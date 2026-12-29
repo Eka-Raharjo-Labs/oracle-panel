@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # update.sh - Update the server panel from git and restart the service
-# Version: 1.0.0 (2026-12-29)
+# Version: 1.1.0 (2026-12-29)
 #
 # Purpose:
 #   Pull the latest panel code (fast-forward only), syntax-check it,
@@ -33,8 +33,10 @@ command -v git >/dev/null 2>&1 || fail "git not found."
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || fail "${SCRIPT_DIR} is not a git checkout. Clone first: git clone https://github.com/Eka-Raharjo-Labs/oracle-panel.git ~/srv/panel"
 
-if [[ -n "$(git status --porcelain)" ]]; then
-    git status --short
+# Scripts are published without executable bits; ignore mode-only diffs.
+git config core.fileMode false || true
+if [[ -n "$(git -c core.fileMode=false status --porcelain)" ]]; then
+    git -c core.fileMode=false status --short
     fail "Working tree has local changes. Commit, stash, or discard them before updating."
 fi
 
@@ -42,6 +44,7 @@ before="$(git rev-parse --short HEAD)"
 log "Current version: $(git log -1 --format='%h %s')"
 log "Pulling latest changes (fast-forward only)."
 git pull --ff-only
+chmod +x update.sh install-panel-oracle-batam-1.sh 2>/dev/null || true
 after="$(git rev-parse --short HEAD)"
 
 if [[ "${before}" == "${after}" ]]; then

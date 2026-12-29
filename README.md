@@ -11,12 +11,20 @@ in-memory cache and the UI switches views instantly from memory.
 ## Features
 
 - **Dashboard** — storage breakdown (system, Docker images, volumes,
-  container layers, build cache, free), memory & swap chart with
+  container layers, build cache, free), memory & swap with
   used/available/cached/buffers, CPU with per-core usage and load average,
   network throughput and totals, container summary, and recommendations
   computed from real state.
+- **Time-series charts with peaks** — CPU, memory/swap, network
+  download/upload, and disk usage are graphed Hostinger-style with gradient
+  fills, a marked peak dot, and min/avg/peak captions. A 5m/15m/1h range
+  selector slices the cached series locally; hover any chart for a
+  crosshair tooltip with time and value. History is kept in memory
+  (host/network/containers 1 hour, storage 24 hours) and served from
+  `GET /api/history?range=5m|15m|1h` with per-series min/avg/peak.
 - **Containers** — every container with state/health, CPU, RAM used vs
-  limit, ports, created time; search filter; start/stop/restart; logs.
+  limit, ports, created time, and per-container CPU/RAM sparkline charts
+  with peak labels; search filter; start/stop/restart; logs.
 - **Projects** — Compose projects auto-discovered under `~/srv`
   (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`,
   up to 3 levels deep). Redeploy runs exactly

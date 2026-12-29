@@ -99,6 +99,14 @@ python3 -m py_compile "${PANEL_DIR}/panel.py" \
     || fail "Installed panel.py failed the syntax check."
 rm -rf "${PANEL_DIR}/__pycache__"
 
+# The publishing route cannot preserve executable bits in git, so scripts
+# land as 100644. Restore +x locally and tell git to ignore mode changes
+# in this checkout so updates never trip over a dirty tree.
+chmod +x "${PANEL_DIR}/update.sh" "${PANEL_DIR}/install-panel-oracle-batam-1.sh" 2>/dev/null || true
+if [[ -d "${PANEL_DIR}/.git" ]]; then
+    sudo -u "${PANEL_USER}" git -C "${PANEL_DIR}" config core.fileMode false || true
+fi
+
 # Migrate a pre-v2 audit log out of the checkout.
 if [[ -f "${PANEL_DIR}/audit.log" && ! -f "${DATA_DIR}/audit.log" ]]; then
     log "Migrating audit log to ${DATA_DIR}/audit.log."

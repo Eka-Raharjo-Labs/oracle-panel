@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.0.0 (2026-12-29)
+# Version: 2.1.0 (2026-12-29)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -58,7 +58,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -75,7 +75,10 @@ SESSION_TTL_SECONDS = 12 * 60 * 60
 LOGIN_MAX_FAILURES = 5
 LOGIN_LOCKOUT_SECONDS = 300
 SAMPLE_INTERVAL_SECONDS = 2
-HISTORY_SAMPLES = 150  # 5 minutes at 2s intervals
+HISTORY_SAMPLES = 1800  # 1 hour at 2s intervals
+CONTAINER_HISTORY_SAMPLES = 720  # 1 hour at 5s intervals
+STORAGE_HISTORY_SAMPLES = 1440  # 24 hours at 60s intervals
+HISTORY_RANGES = {"5m": 300, "15m": 900, "1h": 3600}
 COMPOSE_FILENAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 CONTAINER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
@@ -348,6 +351,7 @@ class HostSampler:
             "mem_pct": round(100.0 * mem_used / mem_total, 1) if mem_total else 0,
             "swap_total": swap_total,
             "swap_used": swap_used,
+            "swap_pct": round(100.0 * swap_used / swap_total, 1) if swap_total else 0,
             "disk_total": disk.total,
             "disk_used": disk.used,
             "disk_free": disk.free,
@@ -362,12 +366,13 @@ class HostSampler:
         with self._lock:
             self.history.append(snapshot)
             self.updated_at = now
+        HISTORY.record_host(snapshot)
         return snapshot
 
     def current(self):
         with self._lock:
             latest = self.history[-1] if self.history else None
-            history = list(self.history)
+            history = list(self.history)[-150:]  # keep /api/host light
         if latest is None:
             latest = self.sample()
             history = [latest]
@@ -389,6 +394,109 @@ class HostSampler:
 
 
 SAMPLER = HostSampler()
+
+
+def _series_stats(points):
+    """points: [(epoch, value)] -> points + min/avg/peak/peak_time."""
+    if not points:
+        return {"points": [], "min": None, "avg": None, "peak": None, "peak_time": None}
+    values = [v for _, v in points]
+    peak = max(values)
+    peak_time = next(t for t, v in points if v == peak)
+    return {
+        "points": [[t, v] for t, v in points],
+        "min": round(min(values), 2),
+        "avg": round(sum(values) / len(values), 2),
+        "peak": round(peak, 2),
+        "peak_time": peak_time,
+    }
+
+
+class HistoryStore:
+    """Memory-bounded time-series ring buffers for charts with peaks.
+
+    Host/network: 1h at 2s. Containers: 1h at 5s, keyed by name, pruned
+    when a container disappears. Storage: 24h at 60s.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.host = deque(maxlen=HISTORY_SAMPLES)
+        self.storage = deque(maxlen=STORAGE_HISTORY_SAMPLES)
+        self.containers = {}  # name -> {cpu, ram, ram_pct: deque[(t, v)]}
+
+    def record_host(self, snap):
+        point = (
+            snap["time"],
+            snap["cpu_pct"],
+            snap["mem_pct"],
+            snap.get("swap_pct", 0),
+            snap["disk_pct"],
+            snap["load"][0],
+            snap["net_rx_bps"],
+            snap["net_tx_bps"],
+        )
+        with self._lock:
+            self.host.append(point)
+
+    def record_storage(self, disk_total, disk_used):
+        pct = round(100.0 * disk_used / disk_total, 2) if disk_total else 0
+        with self._lock:
+            self.storage.append((int(time.time()), pct, disk_used))
+
+    def record_containers(self, containers):
+        now = int(time.time())
+        seen = set()
+        with self._lock:
+            for c in containers:
+                name = c.get("name") or ""
+                stats = c.get("stats")
+                if not name or not stats:
+                    continue
+                seen.add(name)
+                entry = self.containers.get(name)
+                if entry is None:
+                    entry = {
+                        key: deque(maxlen=CONTAINER_HISTORY_SAMPLES)
+                        for key in ("cpu", "ram", "ram_pct")
+                    }
+                    self.containers[name] = entry
+                entry["cpu"].append((now, stats["cpu_pct"]))
+                entry["ram"].append((now, stats["mem_used"]))
+                entry["ram_pct"].append((now, stats["mem_pct"]))
+            for name in list(self.containers):
+                if name not in seen:
+                    del self.containers[name]
+
+    def payload(self, range_seconds):
+        cutoff = time.time() - range_seconds
+        with self._lock:
+            host = [p for p in self.host if p[0] >= cutoff]
+            storage = [p for p in self.storage if p[0] >= cutoff]
+            containers = {
+                name: {k: [pt for pt in dq if pt[0] >= cutoff] for k, dq in e.items()}
+                for name, e in self.containers.items()
+            }
+        keys = ("cpu", "memory", "swap", "disk", "load", "net_down", "net_up")
+        return {
+            "range_seconds": range_seconds,
+            "generated_at": int(time.time()),
+            "host": {
+                key: _series_stats([(p[0], p[i + 1]) for p in host])
+                for i, key in enumerate(keys)
+            },
+            "storage": {
+                "disk_pct": _series_stats([(p[0], p[1]) for p in storage]),
+                "disk_used": _series_stats([(p[0], p[2]) for p in storage]),
+            },
+            "containers": {
+                name: {k: _series_stats(pts) for k, pts in e.items()}
+                for name, e in containers.items()
+            },
+        }
+
+
+HISTORY = HistoryStore()
 
 
 # ---------------------------------------------------------------------------
@@ -828,7 +936,9 @@ class BackgroundCache:
 
 def _produce_containers():
     try:
-        return {"containers": list_containers()}
+        containers = list_containers()
+        HISTORY.record_containers(containers)
+        return {"containers": containers}
     except DockerUnavailable as exc:
         return {"containers": [], "error": str(exc)}
 
@@ -852,6 +962,7 @@ def _produce_projects():
 
 def _produce_storage():
     host = SAMPLER.current()["current"]
+    HISTORY.record_storage(host["disk_total"], host["disk_used"])
     return {
         "disk_total": host["disk_total"],
         "disk_used": host["disk_used"],
@@ -1119,6 +1230,29 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .theme-toggle button{flex:1;padding:7px 0;font-size:12.5px}
   .theme-toggle button.on{background:var(--active);border-color:var(--muted);font-weight:700}
   .detail-rows{margin-top:12px}
+  /* Time-series charts (v2.1) */
+  .range-switch{display:inline-flex;background:var(--chip);border-radius:9px;padding:3px;gap:2px}
+  .range-switch button{border:0;background:transparent;padding:5px 12px;border-radius:7px;
+        font-size:12.5px;color:var(--muted2)}
+  .range-switch button.on{background:var(--card);color:var(--text);font-weight:700;
+        box-shadow:0 1px 4px rgba(23,35,59,.10)}
+  .chart-wrap{position:relative;margin-top:10px}
+  canvas.ts{width:100%;height:118px;display:block;cursor:crosshair}
+  canvas.ts.mini{height:54px}
+  .chart-cap{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin-top:7px}
+  .chart-cap strong{color:var(--text);font-weight:600}
+  .chart-cap .peak{color:var(--amber);font-weight:700}
+  .chart-legend{display:flex;gap:16px;font-size:12px;color:var(--muted2);margin-top:8px}
+  .chart-legend .sw{display:inline-block;width:14px;height:3px;border-radius:2px;
+        vertical-align:middle;margin-right:6px}
+  #chart-tip{position:fixed;pointer-events:none;background:#17233b;color:#fff;border-radius:8px;
+        padding:6px 10px;font-size:12px;display:none;z-index:50;white-space:nowrap;
+        box-shadow:0 6px 20px rgba(23,35,59,.28)}
+  [data-theme="dark"] #chart-tip{background:#e8eef4;color:#17233b}
+  .mini-charts{display:flex;gap:18px;flex-wrap:wrap}
+  .mini-chart{width:190px}
+  .mini-chart .cap{color:var(--muted);font-size:11.5px;margin-top:4px}
+  .mini-chart .cap strong{color:var(--text)}
   @media(max-width:1020px){.grid-3{grid-template-columns:1fr 1fr}.grid-2-1{grid-template-columns:1fr}}
   @media(max-width:860px){
     .layout{flex-direction:column}
@@ -1170,6 +1304,7 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   </div>
 </div>
 <div id="toast"></div>
+<div id="chart-tip"></div>
 <script>
 const CSRF = "__CSRF__";
 const ROUTES = ["dashboard","containers","projects","deployments","logs","settings"];
@@ -1177,7 +1312,10 @@ const TITLES = {dashboard:"Dashboard",containers:"Containers",projects:"Projects
                 deployments:"Deployments",logs:"Logs",settings:"Settings"};
 let route = "dashboard";
 let cache = {host:null, containers:null, projects:null, storage:null,
-             deployments:null, settings:null};
+             deployments:null, settings:null, history:null};
+let historyRange = 900;  // seconds; full 1h series cached, sliced locally
+try{ const r=Number(localStorage.getItem("panel-range"));
+     if([300,900,3600].includes(r)) historyRange=r; }catch(e){}
 let containerFilter = "";
 let logSelection = {id:"", name:"", tail:200, auto:false, text:"", error:""};
 let refreshTimer = null;
@@ -1234,7 +1372,7 @@ document.querySelectorAll("[data-theme-set]").forEach(b=>
     document.documentElement.dataset.theme=b.dataset.themeSet;
     try{localStorage.setItem("panel-theme",b.dataset.themeSet);}catch(e){}
     applyThemeButtons();
-    if(route==="dashboard") drawMemChart();
+    renderRoute();
   }));
 applyThemeButtons();
 function serviceIcon(name,image){
@@ -1262,6 +1400,108 @@ function pageHead(title,extra){
 function markUpdated(){
   const el=document.getElementById("live-updated");
   if(el) el.textContent="Live · updated "+new Date().toLocaleTimeString();
+}
+
+/* ---------------- Time-series charts ----------------
+   Series come from /api/history (full 1h cached in JS); the range
+   selector slices locally, so switching range never waits. */
+function slicePoints(points){
+  if(!points||!points.length) return [];
+  const cutoff=Date.now()/1000-historyRange;
+  return points.filter(p=>p[0]>=cutoff);
+}
+function seriesStats(points){
+  if(!points.length) return null;
+  let min=Infinity,max=-Infinity,sum=0,peakTime=points[0][0];
+  points.forEach(p=>{ if(p[1]<min)min=p[1]; if(p[1]>max){max=p[1];peakTime=p[0];} sum+=p[1]; });
+  return {min:min,avg:sum/points.length,peak:max,peakTime:peakTime};
+}
+function fmtClock(epoch){
+  return new Date(epoch*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+}
+const chartRegistry={};
+function drawChart(id,seriesList,fmt){
+  const canvas=document.getElementById(id);
+  if(!canvas) return;
+  const dpr=window.devicePixelRatio||1;
+  const w=canvas.clientWidth||300, h=canvas.clientHeight||118;
+  canvas.width=w*dpr; canvas.height=h*dpr;
+  const ctx=canvas.getContext("2d"); ctx.scale(dpr,dpr);
+  const dark=document.documentElement.dataset.theme==="dark";
+  const padL=4,padR=4,padT=10,padB=4;
+  const all=seriesList.flatMap(s=>s.points);
+  chartRegistry[id]={seriesList:seriesList,fmt:fmt,geom:{w:w,h:h,padL:padL,padR:padR,padT:padT,padB:padB}};
+  ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle=dark?"#1c2634":"#edf0f4"; ctx.lineWidth=1;
+  [0.25,0.55,0.85].forEach(f=>{ctx.beginPath();ctx.moveTo(0,h*f);ctx.lineTo(w,h*f);ctx.stroke();});
+  if(all.length<2){
+    ctx.fillStyle=dark?"#7d8b9a":"#8a94a6"; ctx.font="12px system-ui";
+    ctx.fillText("Collecting data…",padL+4,h/2);
+    return;
+  }
+  const t0=Math.min(...all.map(p=>p[0])), t1=Math.max(...all.map(p=>p[0]));
+  let vmax=Math.max(...all.map(p=>p[1]));
+  vmax=vmax>0?vmax*1.15:1;
+  const X=t=>padL+(w-padL-padR)*(t1>t0?(t-t0)/(t1-t0):0.5);
+  const Y=v=>h-padB-(h-padT-padB)*Math.min(1,v/vmax);
+  chartRegistry[id].scale={t0:t0,t1:t1,vmax:vmax};
+  seriesList.forEach(s=>{
+    if(s.points.length<2) return;
+    // gradient area fill
+    const grad=ctx.createLinearGradient(0,padT,0,h);
+    grad.addColorStop(0,s.color+"45"); grad.addColorStop(1,s.color+"05");
+    ctx.beginPath();
+    s.points.forEach((p,i)=>{ const x=X(p[0]),y=Y(p[1]); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+    ctx.lineTo(X(s.points[s.points.length-1][0]),h-padB);
+    ctx.lineTo(X(s.points[0][0]),h-padB); ctx.closePath();
+    ctx.fillStyle=grad; ctx.fill();
+    // line
+    ctx.beginPath();
+    s.points.forEach((p,i)=>{ const x=X(p[0]),y=Y(p[1]); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+    ctx.strokeStyle=s.color; ctx.lineWidth=2; ctx.lineJoin="round"; ctx.stroke();
+    // peak marker
+    const st=seriesStats(s.points);
+    if(st){
+      const px=X(st.peakTime), py=Y(st.peak);
+      ctx.beginPath(); ctx.arc(px,py,4,0,Math.PI*2);
+      ctx.fillStyle=s.color; ctx.fill();
+      ctx.lineWidth=2; ctx.strokeStyle=dark?"#10161f":"#fff"; ctx.stroke();
+    }
+  });
+  canvas.onmousemove=event=>{
+    const reg=chartRegistry[id]; if(!reg||!reg.scale) return;
+    const rect=canvas.getBoundingClientRect();
+    const mx=event.clientX-rect.left;
+    const {w,padL,padR}=reg.geom, {t0,t1}=reg.scale;
+    const t=t0+(t1-t0)*Math.max(0,Math.min(1,(mx-padL)/(w-padL-padR)));
+    const lines=reg.seriesList.map(s=>{
+      let best=null,bd=Infinity;
+      s.points.forEach(p=>{const d=Math.abs(p[0]-t); if(d<bd){bd=d;best=p;}});
+      return best?esc(s.label)+" <strong>"+esc(reg.fmt(best[1]))+"</strong>":null;
+    }).filter(Boolean);
+    const tip=document.getElementById("chart-tip");
+    tip.innerHTML=fmtClock(t)+"<br>"+lines.join("<br>");
+    tip.style.display="block";
+    tip.style.left=Math.min(window.innerWidth-170,event.clientX+14)+"px";
+    tip.style.top=(event.clientY+14)+"px";
+  };
+  canvas.onmouseleave=()=>{document.getElementById("chart-tip").style.display="none";};
+}
+function chartCaption(points,fmt){
+  const st=seriesStats(points);
+  if(!st) return '<div class="chart-cap"><span>Collecting data…</span></div>';
+  return '<div class="chart-cap"><span>Min <strong>'+esc(fmt(st.min))+"</strong></span>"+
+    '<span>Avg <strong>'+esc(fmt(st.avg))+"</strong></span>"+
+    '<span>Peak <span class="peak">'+esc(fmt(st.peak))+"</span> · "+fmtClock(st.peakTime)+"</span></div>";
+}
+function hostSeries(key){
+  return cache.history?slicePoints((cache.history.host[key]||{}).points||[]):[];
+}
+function rangeSwitch(){
+  return '<span class="range-switch" role="group" aria-label="Chart range">'+
+    [[300,"5m"],[900,"15m"],[3600,"1h"]].map(([v,label])=>
+      '<button data-range="'+v+'" class="'+(historyRange===v?"on":"")+'">'+label+"</button>").join("")+
+    "</span>";
 }
 
 /* ---------------- Dashboard ---------------- */
@@ -1322,8 +1562,10 @@ function renderDashboard(){
     '<span class="val">'+fmtBytes(cur.mem_used)+"</span></span>"+
     '<span><span style="color:#fbbf24">●</span> <span class="lab">Swap Used</span><br>'+
     '<span class="val">'+fmtBytes(cur.swap_used)+"</span></span></div>"+
-    '<canvas class="chart" id="mem-chart" width="640" height="184"></canvas>'+
-    '<div class="chart-axis"><span id="mem-axis-start"></span><span class="spacer"></span><span>Now</span></div>'+
+    '<div class="chart-wrap"><canvas class="ts" id="chart-memory"></canvas></div>'+
+    chartCaption(hostSeries("memory"),v=>v.toFixed(1)+"%")+
+    '<div class="chart-legend"><span><span class="sw" style="background:#f59e0b"></span>RAM %</span>'+
+    '<span><span class="sw" style="background:#fbbf24"></span>Swap %</span></div>'+
     '<div class="kv detail-rows">'+
     '<div class="row"><span class="k">Used</span><span class="v">'+fmtBytes(cur.mem_used)+" of "+fmtBytes(cur.mem_total)+" ("+cur.mem_pct+"%)</span></div>"+
     '<div class="row"><span class="k">Available</span><span class="v">'+fmtBytes(cur.mem_available||0)+"</span></div>"+
@@ -1342,6 +1584,10 @@ function renderDashboard(){
     '<span class="spacer"></span>'+cpuBadge+"</div>"+
     '<div class="cpu-row"><span class="cpu-big">'+Math.round(cur.cpu_pct)+'%</span>'+
     '<span class="ticks">'+ticks+"</span></div>"+
+    '<div class="chart-wrap"><canvas class="ts" id="chart-cpu"></canvas></div>'+
+    chartCaption(hostSeries("cpu"),v=>v.toFixed(1)+"%")+
+    '<div class="chart-legend"><span><span class="sw" style="background:#3b82f6"></span>CPU %</span>'+
+    '<span><span class="sw" style="background:#a78bfa"></span>Load 1m</span></div>'+
     '<div class="kv">'+
     '<div class="row"><span class="k">Load average</span><span class="v">'+cur.load.join(" · ")+"</span></div>"+
     '<div class="row"><span class="k">Cores</span><span class="v">'+cur.cpu_count+" vCPU "+esc(cur.arch||"")+"</span></div>"+
@@ -1403,43 +1649,62 @@ function renderDashboard(){
       esc(projects[0].key)+'" data-name="'+esc(projects[0].name)+'">Redeploy '+esc(projects[0].name)+
       "</button></div>":"")+"</div>";
 
-  el.innerHTML=pageHead("Dashboard Overview")+
+  const netCard='<div class="card"><div class="card-head"><strong>Network</strong>'+
+    '<span class="spacer"></span><span class="chip">↓ '+fmtBytes(cur.net_rx_bps)+"/s · ↑ "+
+    fmtBytes(cur.net_tx_bps)+"/s</span></div>"+
+    '<div class="chart-wrap"><canvas class="ts" id="chart-network"></canvas></div>'+
+    chartCaption(hostSeries("net_down"),v=>fmtBytes(v)+"/s")+
+    '<div class="chart-legend"><span><span class="sw" style="background:#22c55e"></span>Download</span>'+
+    '<span><span class="sw" style="background:#5bc8d8"></span>Upload</span></div>'+
+    '<div class="kv detail-rows">'+
+    '<div class="row"><span class="k">Transferred</span><span class="v">↓ '+fmtBytes(cur.net_rx_total||0)+
+      " · ↑ "+fmtBytes(cur.net_tx_total||0)+"</span></div>"+
+    '<div class="row"><span class="k">Peak download</span><span class="v">'+
+      esc((()=>{const s=seriesStats(hostSeries("net_down"));
+        return s?fmtBytes(s.peak)+"/s · "+fmtClock(s.peakTime):"-";})())+"</span></div>"+
+    "</div></div>";
+  const diskCard='<div class="card"><div class="card-head"><strong>Disk Usage</strong>'+
+    '<span class="spacer"></span><span class="chip">'+fmtGB(cur.disk_used)+" / "+
+    fmtGB(cur.disk_total)+"</span></div>"+
+    '<div class="cpu-row"><span class="cpu-big">'+cur.disk_pct+'%</span>'+
+    '<span class="muted small">'+fmtGB(cur.disk_free||0)+" free</span></div>"+
+    '<div class="chart-wrap"><canvas class="ts" id="chart-disk"></canvas></div>'+
+    chartCaption(hostSeries("disk"),v=>v.toFixed(1)+"%")+
+    '<div class="chart-legend"><span><span class="sw" style="background:#a78bfa"></span>Disk %</span></div>'+
+    "</div>";
+
+  el.innerHTML=pageHead("Dashboard Overview",rangeSwitch())+
     '<div class="hero-title">Server Health Overview</div>'+
     '<div class="hero-sub">Real-time container, resource, and deployment monitoring for '+
-      esc(cur.hostname)+".</div>"+
+      esc(cur.hostname)+". Charts show the last "+
+      (historyRange===300?"5 minutes":historyRange===900?"15 minutes":"hour")+
+      " with peaks marked.</div>"+
     '<div class="grid grid-2-1">'+storageCard+memoryCard+"</div>"+
-    '<div class="grid grid-3" style="margin-top:14px">'+cpuCard+containersCard+recCard+"</div>";
-  drawMemChart();
+    '<div class="grid grid-3" style="margin-top:14px">'+cpuCard+netCard+diskCard+"</div>"+
+    '<div class="grid" style="grid-template-columns:1fr 1fr;margin-top:14px">'+
+      containersCard+recCard+"</div>";
+  drawDashboardCharts();
   markUpdated();
   updateSidebar(cur);
 }
-function drawMemChart(){
-  const canvas=document.getElementById("mem-chart");
-  if(!canvas||!cache.host) return;
-  const hist=cache.host.history;
-  const ctx=canvas.getContext("2d");
-  const W=canvas.width,H=canvas.height,pad=8;
-  ctx.clearRect(0,0,W,H);
-  ctx.strokeStyle=document.documentElement.dataset.theme==="dark"?"#1c2634":"#edf0f4";ctx.lineWidth=1;
-  [0.25,0.55,0.85].forEach(f=>{ctx.beginPath();ctx.moveTo(0,H*f);ctx.lineTo(W,H*f);ctx.stroke();});
-  const total=cache.host.current.mem_total||1;
-  const swapTotal=cache.host.current.swap_total||1;
-  function line(values,max,color){
-    if(values.length<2) return;
-    ctx.beginPath();
-    values.forEach((v,i)=>{
-      const x=pad+(W-2*pad)*i/(values.length-1);
-      const y=H-pad-(H-2*pad)*Math.min(1,v/max);
-      i?ctx.lineTo(x,y):ctx.moveTo(x,y);
-    });
-    ctx.strokeStyle=color;ctx.lineWidth=3;ctx.lineJoin="round";ctx.stroke();
-  }
-  line(hist.map(h=>h.swap_used),swapTotal,"#fcd9a0");
-  line(hist.map(h=>h.mem_used),total,"#f59e0b");
-  const start=document.getElementById("mem-axis-start");
-  if(start&&hist.length)
-    start.textContent=new Date(hist[0].time*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+function drawDashboardCharts(){
+  drawChart("chart-cpu",[
+    {label:"CPU",color:"#3b82f6",points:hostSeries("cpu")},
+    {label:"Load 1m",color:"#a78bfa",points:hostSeries("load")}
+  ],v=>v.toFixed(1)+"%");
+  drawChart("chart-memory",[
+    {label:"RAM",color:"#f59e0b",points:hostSeries("memory")},
+    {label:"Swap",color:"#fbbf24",points:hostSeries("swap")}
+  ],v=>v.toFixed(1)+"%");
+  drawChart("chart-network",[
+    {label:"Download",color:"#22c55e",points:hostSeries("net_down")},
+    {label:"Upload",color:"#5bc8d8",points:hostSeries("net_up")}
+  ],v=>fmtBytes(v)+"/s");
+  drawChart("chart-disk",[
+    {label:"Disk",color:"#a78bfa",points:hostSeries("disk")}
+  ],v=>v.toFixed(1)+"%");
 }
+function drawMemChart(){ drawDashboardCharts(); }
 function updateSidebar(cur){
   if(!cur) return;
   document.getElementById("side-host").textContent=cur.hostname;
@@ -1488,7 +1753,13 @@ function renderContainers(){
         "<span>RAM <strong>"+ram+"</strong></span>"+
         "<span>Created <strong>"+esc(created)+"</strong></span></span>"+
         '<span class="mono muted">'+esc(c.ports.join(", ")||"-")+"</span>"+
-        containerButtons(c)+"</div>";
+        containerButtons(c)+
+        '<span class="mini-charts" style="flex-basis:100%">'+
+        '<span class="mini-chart"><canvas class="ts mini" id="ccpu-'+esc(c.name)+'"></canvas>'+
+        '<span class="cap">CPU peak <strong data-peak="cpu" data-name="'+esc(c.name)+'">-</strong></span></span>'+
+        '<span class="mini-chart"><canvas class="ts mini" id="cram-'+esc(c.name)+'"></canvas>'+
+        '<span class="cap">RAM peak <strong data-peak="ram" data-name="'+esc(c.name)+'">-</strong></span></span>'+
+        "</span></div>";
     }).join("")+"</div>";
   el.innerHTML=pageHead("Containers")+
     '<div class="hero-title">Containers</div>'+
@@ -1505,7 +1776,27 @@ function renderContainers(){
     const again=document.getElementById("container-search");
     again.focus(); again.setSelectionRange(pos,pos);
   });
+  drawContainerCharts(shown);
   markUpdated();
+}
+function drawContainerCharts(list){
+  const hist=cache.history?cache.history.containers:{};
+  list.forEach(c=>{
+    const entry=hist[c.name]||{};
+    const cpuPts=slicePoints((entry.cpu||{}).points||[]);
+    const ramPts=slicePoints((entry.ram||{}).points||[]);
+    drawChart("ccpu-"+c.name,[{label:"CPU",color:"#3b82f6",points:cpuPts}],
+              v=>v.toFixed(2)+"%");
+    drawChart("cram-"+c.name,[{label:"RAM",color:"#f59e0b",points:ramPts}],
+              v=>fmtBytes(v));
+    document.querySelectorAll('[data-peak][data-name="'+CSS.escape(c.name)+'"]')
+      .forEach(el=>{
+        const pts=el.dataset.peak==="cpu"?cpuPts:ramPts;
+        const st=seriesStats(pts);
+        el.textContent=st?((el.dataset.peak==="cpu"?st.peak.toFixed(2)+"%":fmtBytes(st.peak))+
+          " · "+fmtClock(st.peakTime)):"-";
+      });
+  });
 }
 
 /* ---------------- Projects ---------------- */
@@ -1751,12 +2042,19 @@ document.addEventListener("keydown",event=>{
   if(event.key==="Escape") closeModal();
 });
 document.addEventListener("click",event=>{
+  const rangeBtn=event.target.closest("[data-range]");
+  if(rangeBtn){
+    historyRange=Number(rangeBtn.dataset.range);
+    try{localStorage.setItem("panel-range",String(historyRange));}catch(e){}
+    renderRoute();  // re-slice cached series locally, no fetch
+    return;
+  }
   const themeBtn=event.target.closest("[data-theme-set]");
   if(themeBtn){
     document.documentElement.dataset.theme=themeBtn.dataset.themeSet;
     try{localStorage.setItem("panel-theme",themeBtn.dataset.themeSet);}catch(e){}
     applyThemeButtons();
-    if(route==="dashboard") drawMemChart();
+    renderRoute();
     return;
   }
   const goto=event.target.closest("[data-goto]");
@@ -1790,9 +2088,10 @@ const RENDERERS={dashboard:renderDashboard,containers:renderContainers,
                  projects:renderProjects,deployments:renderDeployments,
                  logs:renderLogs,settings:renderSettings};
 const ENDPOINTS={host:"/api/host",containers:"/api/containers",projects:"/api/projects",
-                 storage:"/api/storage",deployments:"/api/deployments",settings:"/api/settings"};
-const ROUTE_DATA={dashboard:["host","containers","projects","storage"],
-                  containers:["containers","host"],projects:["projects","containers","host"],
+                 storage:"/api/storage",deployments:"/api/deployments",settings:"/api/settings",
+                 history:"/api/history?range=1h"};
+const ROUTE_DATA={dashboard:["host","containers","projects","storage","history"],
+                  containers:["containers","host","history"],projects:["projects","containers","host"],
                   deployments:["deployments","host"],logs:["containers","host"],
                   settings:["settings","host"]};
 let inflight={};
@@ -1932,6 +2231,16 @@ class PanelHandler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             return self._send(200, SAMPLER.current())
+        if path == "/api/history":
+            if not self._require_auth():
+                return
+            query = parse_qs(urlparse(self.path).query)
+            range_name = (query.get("range") or ["15m"])[0]
+            if range_name not in HISTORY_RANGES:
+                return self._send(
+                    400, {"error": "range must be one of 5m, 15m, 1h"}
+                )
+            return self._send(200, HISTORY.payload(HISTORY_RANGES[range_name]))
         if path == "/api/containers":
             if not self._require_auth():
                 return
