@@ -36,6 +36,13 @@ in-memory cache and the UI switches views instantly from memory.
 - **Settings**: panel and server info, read-only.
 - **Light and dark mode**: toggle in the sidebar, stored per browser,
   follows your system preference on first visit.
+- **Confirmation before consequential actions**: project redeploy and
+  down, container stop and restart open a modal showing the target and
+  the exact command that will run. Start and Up stay one-click.
+- **Mobile layout**: on phones the sidebar becomes a bottom navigation
+  bar with safe-area padding, cards stack in one column, tap targets are
+  at least 44px, and modals become bottom sheets. Server info, theme,
+  and sign out live in Settings.
 - **Fast view switching**: host metrics sample every 2s, containers every
   5s, projects every 15s, storage every 60s, all in background threads.
   API responses serve the cache instantly with `updated_at`/`stale`
@@ -119,6 +126,14 @@ Manual deploys are unaffected: if the panel is down, your containers and
 `docker compose` workflow keep working exactly as before.
 
 ## Changelog
+
+- **2.3.0**: Balanced dashboard layout on a dense 12-column grid.
+  Storage card gains per-category breakdown rows with mini bars, a
+  largest-volumes list, and a totals footer. Disk Usage card gains mount,
+  device, filesystem, inode usage, and read/write throughput. Project
+  redeploy/down and container stop/restart now require confirmation in a
+  modal that shows the exact command. Mobile gets a bottom navigation
+  bar, single-column cards, 44px tap targets, and bottom-sheet modals.
 
 - **2.2.1**: Professional connection status in the page header: status
   dot with a subtle pulse while data is fresh, Connected / Reconnecting /

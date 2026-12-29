@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.2.1 (2026-12-30)
+# Version: 2.3.0 (2026-12-30)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -59,7 +59,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.2.1"
+VERSION = "2.3.0"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -287,6 +287,60 @@ def _os_pretty_name():
     return _os_name_cache
 
 
+_mount_cache = None
+
+
+def _root_mount_info():
+    """Device, filesystem, and mountpoint for / from /proc/mounts."""
+    global _mount_cache
+    if _mount_cache is not None:
+        return _mount_cache
+    info = {"device": "", "filesystem": "", "mountpoint": "/"}
+    try:
+        with open("/proc/mounts", encoding="utf-8") as fh:
+            for line in fh:
+                fields = line.split()
+                if len(fields) >= 3 and fields[1] == "/":
+                    info = {
+                        "device": fields[0],
+                        "filesystem": fields[2],
+                        "mountpoint": fields[1],
+                    }
+                    break
+    except OSError:
+        pass
+    _mount_cache = info
+    return info
+
+
+def _read_diskstats(device):
+    """Cumulative read/write bytes for the root device from /proc/diskstats.
+
+    Sector counts are 512-byte units. Matches the full device name first,
+    then falls back to summing whole-disk rows (sd/vd/nvme/mmcblk) so
+    overlay or mapper roots still report real throughput.
+    """
+    name = os.path.basename(device or "")
+    total_read = total_write = 0
+    found = False
+    try:
+        with open("/proc/diskstats", encoding="utf-8") as fh:
+            for line in fh:
+                fields = line.split()
+                if len(fields) < 14:
+                    continue
+                dev = fields[2]
+                if name and dev == name:
+                    return int(fields[5]) * 512, int(fields[9]) * 512
+                if re.fullmatch(r"(sd[a-z]|vd[a-z]|xvd[a-z]|nvme\d+n\d+|mmcblk\d+)", dev):
+                    total_read += int(fields[5]) * 512
+                    total_write += int(fields[9]) * 512
+                    found = True
+    except (OSError, ValueError):
+        return 0, 0
+    return (total_read, total_write) if found else (0, 0)
+
+
 class HostSampler:
     """Samples host metrics every few seconds, keeping a short history."""
 
@@ -295,6 +349,7 @@ class HostSampler:
         self._prev_cpu = None
         self._prev_cores = None
         self._prev_net = None
+        self._prev_disk = None
         self.updated_at = 0
         self._prev_time = None
         self._lock = threading.Lock()
@@ -319,9 +374,17 @@ class HostSampler:
                 delta = tot - ptot
                 pct = 100.0 * (1 - (idl - pidl) / delta) if delta > 0 else 0.0
                 per_core_pct.append(round(max(0.0, min(100.0, pct)), 1))
+        mount = _root_mount_info()
+        disk_read, disk_write = _read_diskstats(mount["device"])
+        disk_read_bps = disk_write_bps = 0.0
+        if self._prev_disk is not None and self._prev_time is not None:
+            elapsed = max(now - self._prev_time, 0.001)
+            disk_read_bps = max(0.0, (disk_read - self._prev_disk[0]) / elapsed)
+            disk_write_bps = max(0.0, (disk_write - self._prev_disk[1]) / elapsed)
         self._prev_cpu = (cpu_total, cpu_idle)
         self._prev_cores = cpu_cores
         self._prev_net = (net_rx, net_tx)
+        self._prev_disk = (disk_read, disk_write)
         self._prev_time = now
 
         mem = _read_meminfo()
@@ -331,6 +394,12 @@ class HostSampler:
         swap_total = mem.get("SwapTotal", 0)
         swap_used = swap_total - mem.get("SwapFree", 0)
         disk = shutil.disk_usage("/")
+        try:
+            vfs = os.statvfs("/")
+            inode_total = vfs.f_files
+            inode_used = max(0, vfs.f_files - vfs.f_ffree)
+        except OSError:
+            inode_total = inode_used = 0
         load1, load5, load15 = os.getloadavg()
         with open("/proc/uptime", encoding="utf-8") as fh:
             uptime = float(fh.read().split()[0])
@@ -357,6 +426,16 @@ class HostSampler:
             "disk_used": disk.used,
             "disk_free": disk.free,
             "disk_pct": round(100.0 * disk.used / disk.total, 1) if disk.total else 0,
+            "disk_device": mount["device"],
+            "disk_filesystem": mount["filesystem"],
+            "disk_mountpoint": mount["mountpoint"],
+            "inode_total": inode_total,
+            "inode_used": inode_used,
+            "inode_pct": round(100.0 * inode_used / inode_total, 1) if inode_total else 0,
+            "disk_read_bps": int(disk_read_bps),
+            "disk_write_bps": int(disk_write_bps),
+            "disk_read_total": disk_read,
+            "disk_write_total": disk_write,
             "load": [round(load1, 2), round(load5, 2), round(load15, 2)],
             "uptime_seconds": int(uptime),
             "net_rx_bps": int(rx_bps),
@@ -726,6 +805,17 @@ def docker_storage():
     )
     containers_rw = sum(c.get("SizeRw", 0) or 0 for c in df.get("Containers") or [])
     build_cache = sum(c.get("Size", 0) or 0 for c in df.get("BuildCache") or [])
+    volume_rows = sorted(
+        (
+            {
+                "name": vol.get("Name") or "",
+                "size": (vol.get("UsageData") or {}).get("Size", 0) or 0,
+            }
+            for vol in df.get("Volumes") or []
+        ),
+        key=lambda row: row["size"],
+        reverse=True,
+    )
     return {
         "images": images,
         "images_count": len(df.get("Images") or []),
@@ -735,6 +825,7 @@ def docker_storage():
         "containers_count": len(df.get("Containers") or []),
         "build_cache": build_cache,
         "build_cache_count": len(df.get("BuildCache") or []),
+        "largest_volumes": volume_rows[:5],
     }
 
 
@@ -1305,20 +1396,120 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .mini-chart{width:190px}
   .mini-chart .cap{color:var(--muted);font-size:11.5px;margin-top:4px}
   .mini-chart .cap strong{color:var(--text)}
-  @media(max-width:1020px){.grid-3{grid-template-columns:1fr 1fr}.grid-2-1{grid-template-columns:1fr}}
-  @media(max-width:860px){
-    .layout{flex-direction:column}
-    aside{width:100%;flex:none;height:auto;position:static;padding:14px 16px;
-          border-right:0;border-bottom:1px solid var(--border2)}
-    .brand{border-bottom:0;padding-bottom:10px}
-    nav{flex-direction:row;overflow-x:auto;margin-top:6px;padding-bottom:4px}
-    nav a{white-space:nowrap}
-    .server-card,.signout-form{display:none}
-    .nav-label{display:none}
-    .side-spacer{display:none}
-    main{padding:18px 16px 36px}
-    .grid-3,.settings-grid{grid-template-columns:1fr}
+  /* Balanced dashboard grid (v2.3): dense 12-column packing */
+  .dash-grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;
+        grid-auto-flow:dense;align-items:start}
+  .dash-grid .card{min-width:0}
+  .span-storage{grid-column:span 7}
+  .span-memory{grid-column:span 5}
+  .span-third{grid-column:span 4}
+  .span-half{grid-column:span 6}
+  /* Storage breakdown rows with mini bars */
+  .breakdown{display:grid;gap:9px;margin-top:16px}
+  .brow{display:grid;grid-template-columns:150px 1fr 86px;gap:12px;align-items:center;font-size:12.5px}
+  .brow .blab{display:flex;align-items:center;gap:7px;min-width:0;color:var(--muted2)}
+  .brow .blab .sw{width:10px;height:10px;border-radius:2px;flex:0 0 10px}
+  .brow .blab span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .brow .bbar{height:7px;background:var(--track);border-radius:4px;overflow:hidden}
+  .brow .bbar i{display:block;height:100%;border-radius:4px}
+  .brow .bamt{text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
+  .brow .bamt .pct{color:var(--muted);font-weight:500}
+  .vol-list{border-top:1px solid var(--line);margin-top:15px;padding-top:12px}
+  .vol-list h4{margin:0 0 9px;font-size:12px;color:var(--muted);font-weight:700;
+        letter-spacing:.06em;text-transform:uppercase}
+  .vol-row{display:flex;gap:12px;font-size:12.5px;padding:4px 0}
+  .vol-row .vn{font-family:ui-monospace,Menlo,monospace;white-space:nowrap;
+        overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .vol-row .vs{margin-left:auto;font-weight:600;font-variant-numeric:tabular-nums}
+  .card-foot{border-top:1px solid var(--line);margin-top:14px;padding-top:11px;
+        display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
+  .card-foot strong{color:var(--text)}
+  /* Confirmation modal (v2.3) */
+  .confirm-backdrop{position:fixed;inset:0;background:rgba(23,35,59,.5);display:none;
+        align-items:center;justify-content:center;padding:20px;z-index:60}
+  .confirm-backdrop.open{display:flex}
+  .confirm{background:var(--card);color:var(--text);border:1px solid var(--border);
+        border-radius:16px;width:min(480px,100%);padding:22px;
+        box-shadow:0 18px 50px rgba(23,35,59,.28)}
+  .confirm h3{margin:0 0 6px;font-size:16px}
+  .confirm .target{font-weight:700}
+  .confirm p{color:var(--muted2);font-size:13.5px;line-height:1.55;margin:8px 0}
+  .confirm .cmd{background:var(--strip);border:1px solid var(--line);border-radius:10px;
+        padding:11px 13px;font-family:ui-monospace,Menlo,monospace;font-size:12.5px;
+        word-break:break-all;margin:12px 0}
+  .confirm .warn{background:var(--amber-bg);color:var(--amber);border-radius:10px;
+        padding:10px 13px;font-size:13px;line-height:1.5;margin:12px 0}
+  .confirm .btns{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
+  .confirm .btns button{min-height:40px;padding:9px 18px}
+  button.confirm-danger{background:var(--red);border-color:var(--red);color:#fff}
+  button.confirm-danger:hover{filter:brightness(1.08);background:var(--red);color:#fff}
+  @media(max-width:1024px){
+    .span-storage,.span-memory{grid-column:span 6}
+    .span-third{grid-column:span 6}
+    .grid-3{grid-template-columns:1fr 1fr}.grid-2-1{grid-template-columns:1fr}
   }
+  @media(max-width:768px){
+    /* Bottom navigation: sidebar becomes a fixed tab bar */
+    .layout{flex-direction:column}
+    aside{position:fixed;left:0;right:0;bottom:0;top:auto;width:100%;height:auto;
+          flex:none;padding:6px 6px calc(6px + env(safe-area-inset-bottom));
+          border-right:0;border-top:1px solid var(--border2);z-index:45;
+          background:var(--side);overflow:visible}
+    .brand,.nav-label,.server-card,.theme-toggle,.signout-form,.side-spacer{display:none}
+    nav{flex-direction:row;gap:2px}
+    nav a{flex:1;flex-direction:column;gap:3px;padding:7px 2px;font-size:10.5px;
+          min-height:52px;justify-content:center;border-radius:10px;text-align:center}
+    nav a svg{width:21px;height:21px;flex:0 0 21px}
+    main{padding:16px 14px calc(92px + env(safe-area-inset-bottom))}
+    .hero-title{font-size:20px;margin-top:16px}
+    .hero-sub{font-size:13px}
+    .span-storage,.span-memory,.span-third,.span-half{grid-column:span 12}
+    .grid-3,.settings-grid{grid-template-columns:1fr}
+    .card{padding:16px}
+    button{min-height:44px;padding:10px 15px}
+    input,select{min-height:44px;font-size:16px}
+    .range-switch button{min-height:36px}
+    .theme-toggle button{min-height:40px}
+    .toolbar{gap:8px}
+    .toolbar input[type=search]{min-width:0;flex:1}
+    .toolbar select{flex:1;min-width:0}
+    .full-row{flex-direction:column;align-items:stretch;gap:9px;padding:14px 16px}
+    .full-row .meta{min-width:0}
+    .stat-cols{flex-wrap:wrap;gap:8px 16px}
+    .actions{display:flex;gap:8px}
+    .actions button{flex:1}
+    .prow .last{padding-left:0}
+    .prow button.primary{flex:1}
+    .mini-charts{flex-direction:column;gap:12px}
+    .mini-chart{width:100%}
+    canvas.ts{height:110px}
+    canvas.ts.mini{height:64px}
+    .log-term{white-space:pre;word-break:normal;overflow:auto;height:56vh;font-size:12px}
+    .trow{flex-direction:column;gap:4px}
+    .trow .when{min-width:0}
+    .modal-backdrop{padding:0;align-items:flex-end}
+    .modal{width:100%;max-height:92vh;border-radius:16px 16px 0 0}
+    .confirm-backdrop{padding:0;align-items:flex-end}
+    .confirm{width:100%;border-radius:16px 16px 0 0;
+          padding:20px 18px calc(18px + env(safe-area-inset-bottom))}
+    .confirm .btns button{flex:1;min-height:48px}
+    #toast{left:14px;right:14px;bottom:calc(84px + env(safe-area-inset-bottom));max-width:none}
+    .conn-status{font-size:12px}
+    .mem-nums{gap:22px}
+    .cpu-big{font-size:30px}
+  }
+  @media(max-width:480px){
+    main{padding-left:12px;padding-right:12px}
+    .page-head{gap:8px}
+    .page-head h2{font-size:14px}
+    .conn-sep{display:none}
+    .brow{grid-template-columns:112px 1fr 76px;gap:9px;font-size:12px}
+    .legend{gap:12px}
+    .kv .row{flex-wrap:wrap}
+    nav a{font-size:10px}
+    .hero-title{font-size:19px}
+  }
+  html,body{overflow-x:hidden}
 </style></head><body>
 <div class="layout">
 <aside>
@@ -1372,6 +1563,19 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
     <div class="modal-head"><strong id="modal-title"></strong>
       <span style="flex:1"></span><button id="modal-close">Close</button></div>
     <pre id="modal-body">Loading…</pre>
+  </div>
+</div>
+<div class="confirm-backdrop" id="confirm-backdrop">
+  <div class="confirm" role="alertdialog" aria-modal="true"
+       aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <h3 id="confirm-title"></h3>
+    <p id="confirm-text"></p>
+    <div class="cmd" id="confirm-cmd"></div>
+    <div class="warn" id="confirm-warn"></div>
+    <div class="btns">
+      <button id="confirm-cancel" type="button">Cancel</button>
+      <button id="confirm-ok" type="button" class="primary">Confirm</button>
+    </div>
   </div>
 </div>
 <div id="toast"></div>
@@ -1622,8 +1826,9 @@ function renderDashboard(){
         '. Retrying automatically every few seconds.</div>';
     }else{
       el.innerHTML=pageHead("Dashboard Overview")+
-        '<div class="grid grid-2-1" style="margin-top:18px"><div class="skeleton"></div><div class="skeleton"></div></div>'+
-        '<div class="grid grid-3" style="margin-top:14px"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>';
+        '<div class="dash-grid" style="margin-top:18px"><div class="skeleton span-storage"></div>'+
+        '<div class="skeleton span-memory"></div><div class="skeleton span-third"></div>'+
+        '<div class="skeleton span-third"></div><div class="skeleton span-third"></div></div>';
     }
     return;
   }
@@ -1632,7 +1837,7 @@ function renderDashboard(){
   let storageCard="";
   if(st){
     const total=st.disk_total, used=st.disk_used, free=Math.max(0,total-used);
-    let segments, legend;
+    let segments, breakdown, volList="";
     if(st.docker){
       const images=st.docker.images, volumes=st.docker.volumes;
       const other=Math.max(0,used-images-volumes-st.docker.containers_rw-st.docker.build_cache);
@@ -1640,33 +1845,54 @@ function renderDashboard(){
         {label:"System & other",bytes:other,color:"#3b82f6"},
         {label:"Docker images ("+(st.docker.images_count||0)+")",bytes:images,color:"#5bc8d8"},
         {label:"Volumes ("+(st.docker.volumes_count||0)+")",bytes:volumes,color:"#a78bfa"},
-        {label:"Container layers",bytes:st.docker.containers_rw||0,color:"#f59e0b"},
-        {label:"Build cache",bytes:st.docker.build_cache||0,color:"#f472b6"},
+        {label:"Container layers ("+(st.docker.containers_count||0)+")",bytes:st.docker.containers_rw||0,color:"#f59e0b"},
+        {label:"Build cache ("+(st.docker.build_cache_count||0)+")",bytes:st.docker.build_cache||0,color:"#f472b6"},
         {label:"Free",bytes:free,color:"#c9d4e0"}];
       segments=parts.map(p=>'<span style="width:'+(100*p.bytes/total).toFixed(2)+'%;background:'+p.color+'"></span>').join("");
-      legend=parts.map(p=>'<span><span class="sw" style="background:'+p.color+'"></span>'+esc(p.label)+
-        '<br><span class="amt">'+fmtGB(p.bytes)+"</span></span>").join("");
+      breakdown=parts.map(p=>'<div class="brow"><span class="blab"><span class="sw" style="background:'+
+        p.color+'"></span><span>'+esc(p.label)+'</span></span>'+
+        '<span class="bbar"><i style="width:'+Math.min(100,100*p.bytes/Math.max(used,1)).toFixed(1)+
+        '%;background:'+p.color+'"></i></span>'+
+        '<span class="bamt">'+fmtGB(p.bytes)+' <span class="pct">'+
+        (total?(100*p.bytes/total).toFixed(1):"0")+'%</span></span></div>').join("");
+      const largest=(st.docker.largest_volumes||[]).filter(v=>v.size>0);
+      if(largest.length)
+        volList='<div class="vol-list"><h4>Largest volumes</h4>'+
+          largest.map(v=>'<div class="vol-row"><span class="vn">'+esc(v.name)+
+            '</span><span class="vs">'+fmtBytes(v.size)+"</span></div>").join("")+"</div>";
     }else{
-      segments='<span style="width:'+(100*used/total).toFixed(2)+'%;background:#3b82f6"></span>';
-      legend='<span><span class="sw" style="background:#3b82f6"></span>Used<br><span class="amt">'+fmtGB(used)+'</span></span>'+
-             '<span><span class="sw" style="background:#d5dbe3"></span>Free<br><span class="amt">'+fmtGB(free)+"</span></span>"+
-             '<span class="muted">Docker breakdown unavailable</span>';
+      const parts=[
+        {label:"Used",bytes:used,color:"#3b82f6"},
+        {label:"Free",bytes:free,color:"#c9d4e0"}];
+      segments=parts.map(p=>'<span style="width:'+(100*p.bytes/total).toFixed(2)+'%;background:'+p.color+'"></span>').join("");
+      breakdown=parts.map(p=>'<div class="brow"><span class="blab"><span class="sw" style="background:'+
+        p.color+'"></span><span>'+esc(p.label)+'</span></span>'+
+        '<span class="bbar"><i style="width:'+Math.min(100,100*p.bytes/Math.max(used,1)).toFixed(1)+
+        '%;background:'+p.color+'"></i></span>'+
+        '<span class="bamt">'+fmtGB(p.bytes)+' <span class="pct">'+
+        (total?(100*p.bytes/total).toFixed(1):"0")+'%</span></span></div>').join("")+
+        '<div class="muted small">Docker breakdown unavailable</div>';
     }
-    storageCard='<div class="card"><div class="card-head"><strong>Storage &amp; Volumes</strong>'+
+    storageCard='<div class="card span-storage"><div class="card-head"><strong>Storage &amp; Volumes</strong>'+
       '<span class="spacer"></span><span class="chip">'+fmtGB(used)+" / "+fmtGB(total)+' Used</span>'+
       '<span class="chip">'+fmtGB(free)+' Free</span></div>'+
       '<div style="font-weight:600;margin-top:16px">Boot volume</div>'+
-      '<div class="segbar">'+segments+'</div><div class="legend">'+legend+"</div>"+
+      '<div class="segbar">'+segments+'</div>'+
+      '<div class="breakdown">'+breakdown+"</div>"+volList+
+      '<div class="card-foot"><span>Total <strong>'+fmtGB(total)+'</strong></span>'+
+      '<span>Used <strong>'+fmtGB(used)+'</strong></span>'+
+      '<span>Free <strong>'+fmtGB(free)+'</strong></span>'+
+      '<span>Usage <strong>'+(total?(100*used/total).toFixed(1):"0")+'%</strong></span></div>'+
       '</div>';
   }
 
   if(!storageCard)
-    storageCard='<div class="card"><div class="card-head"><strong>Storage &amp; Volumes</strong></div>'+
+    storageCard='<div class="card span-storage"><div class="card-head"><strong>Storage &amp; Volumes</strong></div>'+
       '<div class="skeleton" style="margin-top:16px;min-height:150px"></div></div>';
   const memBadge=cur.mem_pct<20?'<span class="badge warn">LOW USE</span>':
                  cur.mem_pct<75?'<span class="badge good">MODERATE</span>':
                  '<span class="badge bad">HIGH</span>';
-  const memoryCard='<div class="card"><div class="card-head"><strong>Memory &amp; Swap</strong>'+
+  const memoryCard='<div class="card span-memory"><div class="card-head"><strong>Memory &amp; Swap</strong>'+
     '<span class="spacer"></span>'+memBadge+"</div>"+
     '<div class="mem-nums"><span><span style="color:#f59e0b">●</span> <span class="lab">RAM Used</span><br>'+
     '<span class="val">'+fmtBytes(cur.mem_used)+"</span></span>"+
@@ -1690,7 +1916,7 @@ function renderDashboard(){
   let ticks="";
   for(let i=0;i<20;i++)
     ticks+='<i class="'+(i<ticksOn?("on"+(cur.cpu_pct>=85?" hot":"")):"")+'"></i>';
-  const cpuCard='<div class="card"><div class="card-head"><strong>CPU Health</strong>'+
+  const cpuCard='<div class="card span-third"><div class="card-head"><strong>CPU Health</strong>'+
     '<span class="spacer"></span>'+cpuBadge+"</div>"+
     '<div class="cpu-row"><span class="cpu-big">'+Math.round(cur.cpu_pct)+'%</span>'+
     '<span class="ticks">'+ticks+"</span></div>"+
@@ -1722,7 +1948,7 @@ function renderDashboard(){
       '<span class="sub">'+ram+" · :"+esc(port)+"</span></span>"+
       '<span class="state '+esc(stateLabel(c))+'">'+esc(stateLabel(c))+"</span></div>";
   }).join("");
-  const containersCard='<div class="card"><div class="card-head"><strong>Containers</strong>'+
+  const containersCard='<div class="card span-half"><div class="card-head"><strong>Containers</strong>'+
     '<span class="spacer"></span><span class="badge '+(healthy===running&&running?"good":"warn")+'">'+
     running+" RUNNING · "+healthy+' HEALTHY</span></div>'+
     (cache.containers&&cache.containers.error
@@ -1748,16 +1974,16 @@ function renderDashboard(){
       '<span class="sub mono">~/srv/'+esc(p.relative_path)+"</span></span>"+
       '<span class="svc">'+badges+"</span>"+
       '<button class="primary" data-project-action="redeploy" data-key="'+esc(p.key)+
-      '" data-name="'+esc(p.name)+'">Redeploy</button>'+
+      '" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Redeploy</button>'+
       '<span class="last">'+last+"</span></div>";
   }).join("");
-  const projectsCard='<div class="card"><div class="card-head"><strong>Projects</strong>'+
+  const projectsCard='<div class="card span-half"><div class="card-head"><strong>Projects</strong>'+
     '<span class="spacer"></span><span class="chip">'+projects.length+' project(s)</span></div>'+
     (projects.length?'<div class="plist">'+projRows+"</div>"
       : '<div class="muted" style="margin-top:14px">No Compose projects found under ~/srv yet.</div>')+
     '<div style="margin-top:14px"><button data-goto="projects">View projects</button></div></div>';
 
-  const netCard='<div class="card"><div class="card-head"><strong>Network</strong>'+
+  const netCard='<div class="card span-third"><div class="card-head"><strong>Network</strong>'+
     '<span class="spacer"></span><span class="chip">↓ '+fmtBytes(cur.net_rx_bps)+"/s · ↑ "+
     fmtBytes(cur.net_tx_bps)+"/s</span></div>"+
     '<div class="chart-wrap"><canvas class="ts" id="chart-network"></canvas></div>'+
@@ -1771,7 +1997,7 @@ function renderDashboard(){
       esc((()=>{const s=seriesStats(hostSeries("net_down"));
         return s?fmtBytes(s.peak)+"/s · "+fmtClock(s.peakTime):"-";})())+"</span></div>"+
     "</div></div>";
-  const diskCard='<div class="card"><div class="card-head"><strong>Disk Usage</strong>'+
+  const diskCard='<div class="card span-third"><div class="card-head"><strong>Disk Usage</strong>'+
     '<span class="spacer"></span><span class="chip">'+fmtGB(cur.disk_used)+" / "+
     fmtGB(cur.disk_total)+"</span></div>"+
     '<div class="cpu-row"><span class="cpu-big">'+cur.disk_pct+'%</span>'+
@@ -1779,7 +2005,22 @@ function renderDashboard(){
     '<div class="chart-wrap"><canvas class="ts" id="chart-disk"></canvas></div>'+
     chartCaption(hostSeries("disk"),v=>v.toFixed(1)+"%")+
     '<div class="chart-legend"><span><span class="sw" style="background:#a78bfa"></span>Disk %</span></div>'+
-    "</div>";
+    '<div class="kv detail-rows">'+
+    '<div class="row"><span class="k">Mount</span><span class="v mono">'+
+      esc(cur.disk_mountpoint||"/")+"</span></div>"+
+    (cur.disk_device?'<div class="row"><span class="k">Device</span><span class="v mono">'+
+      esc(cur.disk_device)+"</span></div>":"")+
+    (cur.disk_filesystem?'<div class="row"><span class="k">Filesystem</span><span class="v">'+
+      esc(cur.disk_filesystem)+"</span></div>":"")+
+    '<div class="row"><span class="k">Used</span><span class="v">'+fmtGB(cur.disk_used)+
+      " of "+fmtGB(cur.disk_total)+"</span></div>"+
+    '<div class="row"><span class="k">Free</span><span class="v">'+fmtGB(cur.disk_free||0)+"</span></div>"+
+    (cur.inode_total?'<div class="row"><span class="k">Inodes</span><span class="v">'+
+      Number(cur.inode_used||0).toLocaleString()+" / "+
+      Number(cur.inode_total).toLocaleString()+" ("+(cur.inode_pct||0)+"%)</span></div>":"")+
+    '<div class="row"><span class="k">Read / Write</span><span class="v">'+
+      fmtBytes(cur.disk_read_bps||0)+"/s · "+fmtBytes(cur.disk_write_bps||0)+"/s</span></div>"+
+    "</div></div>";
 
   el.innerHTML=pageHead("Dashboard Overview",rangeSwitch())+
     '<div class="hero-title">Server Health Overview</div>'+
@@ -1787,9 +2028,7 @@ function renderDashboard(){
       esc(cur.hostname)+". Charts show the last "+
       (historyRange===300?"5 minutes":historyRange===900?"15 minutes":"hour")+
       " with peaks marked.</div>"+
-    '<div class="grid grid-2-1">'+storageCard+memoryCard+"</div>"+
-    '<div class="grid grid-3" style="margin-top:14px">'+cpuCard+netCard+diskCard+"</div>"+
-    '<div class="grid" style="grid-template-columns:1fr 1fr;margin-top:14px">'+
+    '<div class="dash-grid">'+storageCard+memoryCard+cpuCard+netCard+diskCard+
       containersCard+projectsCard+"</div>";
   drawDashboardCharts();
   markUpdated();
@@ -1947,9 +2186,9 @@ function renderProjects(){
         '<span class="sub mono">~/srv/'+esc(p.relative_path)+"/"+esc(p.compose_file)+"</span></span>"+
         "<span>"+badges+"</span>"+last+
         '<span class="actions">'+
-        '<button class="primary" data-project-action="redeploy" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'">Redeploy</button>'+
-        '<button data-project-action="up" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'">Up</button>'+
-        '<button class="danger" data-project-action="down" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'">Down</button>'+
+        '<button class="primary" data-project-action="redeploy" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Redeploy</button>'+
+        '<button data-project-action="up" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Up</button>'+
+        '<button class="danger" data-project-action="down" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Down</button>'+
         "</span></div>";
     }).join("")+"</div>";
   el.innerHTML=pageHead("Projects")+
@@ -2103,22 +2342,112 @@ function renderSettings(){
 }
 
 /* ---------------- Actions, modal, router ---------------- */
-async function containerAction(id,action,name){
-  if((action==="stop"||action==="restart")&&
-     !confirm(action[0].toUpperCase()+action.slice(1)+" container "+name+"?")) return;
-  try{
-    await post("/api/containers/"+encodeURIComponent(id)+"/"+action);
-    toast(name+": "+action+" done");
-    await refreshActive();
-  }catch(error){ toast(error.message,true); }
+/* Confirmation modal for consequential actions. Start and Up stay
+   one-click; redeploy, down, stop, and restart always ask first and
+   show the exact command that will run. */
+let pendingConfirm=null;
+let confirmReturnFocus=null;
+function openConfirm(opts){
+  pendingConfirm=opts;
+  confirmReturnFocus=document.activeElement;
+  document.getElementById("confirm-title").textContent=opts.title;
+  document.getElementById("confirm-text").innerHTML=
+    'Target: <span class="target">'+esc(opts.target)+"</span>";
+  document.getElementById("confirm-cmd").textContent=opts.command;
+  const warn=document.getElementById("confirm-warn");
+  warn.textContent=opts.warning||"";
+  warn.style.display=opts.warning?"block":"none";
+  const ok=document.getElementById("confirm-ok");
+  ok.textContent=opts.confirmLabel||"Confirm";
+  ok.className=opts.danger?"confirm-danger":"primary";
+  document.getElementById("confirm-backdrop").classList.add("open");
+  document.getElementById("confirm-cancel").focus();
 }
-async function projectAction(key,action,name){
-  if(action==="down"&&!confirm("Stop project "+name+" (docker compose down)?")) return;
-  try{
-    const data=await post("/api/projects/"+encodeURIComponent(key)+"/"+action);
-    openModal(name+": "+action,"Job started…");
-    pollJob(data.job_id);
-  }catch(error){ toast(error.message,true); }
+function closeConfirm(){
+  pendingConfirm=null;
+  document.getElementById("confirm-backdrop").classList.remove("open");
+  if(confirmReturnFocus&&confirmReturnFocus.focus) confirmReturnFocus.focus();
+  confirmReturnFocus=null;
+}
+document.getElementById("confirm-cancel").addEventListener("click",closeConfirm);
+document.getElementById("confirm-ok").addEventListener("click",()=>{
+  const opts=pendingConfirm;
+  closeConfirm();
+  if(opts&&opts.run) opts.run();
+});
+document.getElementById("confirm-backdrop").addEventListener("click",event=>{
+  if(event.target.id==="confirm-backdrop") closeConfirm();
+});
+document.addEventListener("keydown",event=>{
+  const backdrop=document.getElementById("confirm-backdrop");
+  if(!backdrop.classList.contains("open")) return;
+  if(event.key==="Escape"){ event.preventDefault(); closeConfirm(); }
+  if(event.key==="Tab"){
+    const btns=[document.getElementById("confirm-cancel"),
+                document.getElementById("confirm-ok")];
+    const idx=btns.indexOf(document.activeElement);
+    event.preventDefault();
+    btns[(idx+(event.shiftKey?-1:1)+btns.length)%btns.length].focus();
+  }
+});
+async function containerAction(id,action,name){
+  const run=async()=>{
+    try{
+      await post("/api/containers/"+encodeURIComponent(id)+"/"+action);
+      toast(name+": "+action+" done");
+      await refreshActive();
+    }catch(error){ toast(error.message,true); }
+  };
+  if(action==="stop"||action==="restart"){
+    openConfirm({
+      title:(action==="stop"?"Stop":"Restart")+" container?",
+      target:name,
+      command:"docker "+action+" "+name,
+      warning:action==="stop"
+        ? "The container stops immediately. Services depending on it will be unavailable until it is started again."
+        : "The container restarts now. Expect a short interruption while it comes back up.",
+      confirmLabel:action==="stop"?"Stop container":"Restart container",
+      danger:action==="stop",
+      run:run
+    });
+    return;
+  }
+  run();
+}
+async function projectAction(key,action,name,path){
+  const run=async()=>{
+    try{
+      const data=await post("/api/projects/"+encodeURIComponent(key)+"/"+action);
+      openModal(name+": "+action,"Job started…");
+      pollJob(data.job_id);
+    }catch(error){ toast(error.message,true); }
+  };
+  const where=path?" (in ~/srv/"+path+")":"";
+  if(action==="redeploy"){
+    openConfirm({
+      title:"Redeploy project?",
+      target:name,
+      command:"docker compose pull && docker compose up -d"+where,
+      warning:"Containers are recreated with the pulled images. Expect a short interruption for this project while services restart.",
+      confirmLabel:"Redeploy now",
+      danger:false,
+      run:run
+    });
+    return;
+  }
+  if(action==="down"){
+    openConfirm({
+      title:"Stop project?",
+      target:name,
+      command:"docker compose down"+where,
+      warning:"All containers in this project stop and are removed. Named volumes and data stay on disk. The project stays down until you start it again.",
+      confirmLabel:"Stop project",
+      danger:true,
+      run:run
+    });
+    return;
+  }
+  run();
 }
 async function pollJob(jobId){
   try{
@@ -2183,7 +2512,7 @@ document.addEventListener("click",event=>{
   const ca=event.target.closest("[data-container-action]");
   if(ca){ containerAction(ca.dataset.id,ca.dataset.containerAction,ca.dataset.name); return; }
   const pa=event.target.closest("[data-project-action]");
-  if(pa){ projectAction(pa.dataset.key,pa.dataset.projectAction,pa.dataset.name); return; }
+  if(pa){ projectAction(pa.dataset.key,pa.dataset.projectAction,pa.dataset.name,pa.dataset.path); return; }
   const lg=event.target.closest("[data-logs]");
   if(lg){ showLogsModal(lg.dataset.logs,lg.dataset.name); return; }
   if(event.target.closest("[data-refresh]")){ refreshActive(); return; }
