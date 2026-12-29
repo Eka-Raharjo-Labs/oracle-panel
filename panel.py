@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.1.0 (2026-12-29)
+# Version: 2.1.1 (2026-12-29)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -58,7 +58,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -1316,6 +1316,8 @@ let cache = {host:null, containers:null, projects:null, storage:null,
 let historyRange = 900;  // seconds; full 1h series cached, sliced locally
 try{ const r=Number(localStorage.getItem("panel-range"));
      if([300,900,3600].includes(r)) historyRange=r; }catch(e){}
+let loadErrors = {};   // key -> last fetch error message
+let loadSettled = {};  // key -> true once first attempt finished (ok or error)
 let containerFilter = "";
 let logSelection = {id:"", name:"", tail:200, auto:false, text:"", error:""};
 let refreshTimer = null;
@@ -1343,14 +1345,25 @@ function fmtWhen(ts){
   const d=new Date(ts); if(isNaN(d)) return String(ts||"");
   return d.toLocaleString([], {day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});
 }
+async function fetchWithTimeout(path,options,timeoutMs){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),timeoutMs||4000);
+  try{
+    return await fetch(path,Object.assign({},options||{},{signal:controller.signal}));
+  }catch(error){
+    if(error&&error.name==="AbortError")
+      throw new Error("Request timed out: "+path);
+    throw error;
+  }finally{ clearTimeout(timer); }
+}
 async function api(path){
-  const r=await fetch(path);
+  const r=await fetchWithTimeout(path,{},4000);
   if(r.status===401){location.href="/";throw new Error("Session expired");}
   if(!r.ok) throw new Error("HTTP "+r.status);
   return r.json();
 }
 async function post(path){
-  const r=await fetch(path,{method:"POST",headers:{"X-CSRF-Token":CSRF}});
+  const r=await fetchWithTimeout(path,{method:"POST",headers:{"X-CSRF-Token":CSRF}},40000);
   const data=await r.json().catch(()=>({}));
   if(!r.ok) throw new Error(data.error||("HTTP "+r.status));
   return data;
@@ -1510,9 +1523,19 @@ function renderDashboard(){
   const host=cache.host, cur=host?host.current:null;
   const containers=cache.containers?cache.containers.containers:[];
   const projects=cache.projects?cache.projects.projects:[];
-  if(!cur){ el.innerHTML=pageHead("Dashboard Overview")+
-    '<div class="grid grid-2-1" style="margin-top:18px"><div class="skeleton"></div><div class="skeleton"></div></div>'+
-    '<div class="grid grid-3" style="margin-top:14px"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>'; return; }
+  if(!cur){
+    if(loadSettled.host){
+      el.innerHTML=pageHead("Dashboard Overview")+
+        '<div class="error-box" style="margin-top:18px">Could not load host metrics'+
+        (loadErrors.host?": "+esc(loadErrors.host):"")+
+        '. Retrying automatically every few seconds.</div>';
+    }else{
+      el.innerHTML=pageHead("Dashboard Overview")+
+        '<div class="grid grid-2-1" style="margin-top:18px"><div class="skeleton"></div><div class="skeleton"></div></div>'+
+        '<div class="grid grid-3" style="margin-top:14px"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>';
+    }
+    return;
+  }
 
   const st=cache.storage;
   let storageCard="";
@@ -1688,6 +1711,10 @@ function renderDashboard(){
   updateSidebar(cur);
 }
 function drawDashboardCharts(){
+  try{ drawDashboardChartsInner(); }
+  catch(error){ console.error("chart rendering failed",error); }
+}
+function drawDashboardChartsInner(){
   drawChart("chart-cpu",[
     {label:"CPU",color:"#3b82f6",points:hostSeries("cpu")},
     {label:"Load 1m",color:"#a78bfa",points:hostSeries("load")}
@@ -1923,8 +1950,8 @@ function renderLogs(){
 async function fetchLogs(){
   if(!logSelection.id) return;
   try{
-    const r=await fetch("/api/containers/"+encodeURIComponent(logSelection.id)+
-                        "/logs?tail="+logSelection.tail);
+    const r=await fetchWithTimeout("/api/containers/"+encodeURIComponent(logSelection.id)+
+                        "/logs?tail="+logSelection.tail,{},15000);
     if(r.status===401){location.href="/";return;}
     if(!r.ok){
       const data=await r.json().catch(()=>({}));
@@ -2016,7 +2043,7 @@ async function pollJob(jobId){
 async function showLogsModal(id,name){
   openModal(name+" — logs (last 200 lines)","Loading…");
   try{
-    const r=await fetch("/api/containers/"+encodeURIComponent(id)+"/logs?tail=200");
+    const r=await fetchWithTimeout("/api/containers/"+encodeURIComponent(id)+"/logs?tail=200",{},15000);
     if(!r.ok) throw new Error("HTTP "+r.status);
     const body=document.getElementById("modal-body");
     body.textContent=(await r.text())||"(no log output)";
@@ -2097,20 +2124,39 @@ const ROUTE_DATA={dashboard:["host","containers","projects","storage","history"]
 let inflight={};
 function fetchKey(key){
   if(inflight[key]) return inflight[key];
-  inflight[key]=api(ENDPOINTS[key]).then(data=>{cache[key]=data;return data;})
-    .finally(()=>{delete inflight[key];});
+  inflight[key]=api(ENDPOINTS[key])
+    .then(data=>{cache[key]=data;delete loadErrors[key];return data;})
+    .catch(error=>{loadErrors[key]=error.message||String(error);throw error;})
+    .finally(()=>{
+      delete inflight[key];
+      loadSettled[key]=true;
+      // Render immediately with whatever has arrived; never wait for
+      // the slowest endpoint to paint the dashboard.
+      if((ROUTE_DATA[route]||[]).includes(key)) renderRoute();
+    });
   return inflight[key];
 }
 function renderRoute(){
   // Instant render from memory; never wait for the network to switch views.
-  if(cache.host) updateSidebar(cache.host.current);
-  const searchFocused=document.activeElement&&document.activeElement.id==="container-search";
-  if(!(route==="containers"&&searchFocused)) RENDERERS[route]();
+  try{
+    if(cache.host) updateSidebar(cache.host.current);
+    const searchFocused=document.activeElement&&document.activeElement.id==="container-search";
+    if(!(route==="containers"&&searchFocused)) RENDERERS[route]();
+  }catch(error){
+    console.error("render failed",error);
+    const el=document.getElementById("view-"+route);
+    if(el&&!el.innerHTML.trim())
+      el.innerHTML='<div class="error-box">Rendering failed: '+esc(error.message||error)+
+        '. Data will retry on the next refresh.</div>';
+  }
   applyThemeButtons();
 }
 async function loadForRoute(){
   const keys=ROUTE_DATA[route]||[];
-  await Promise.all(keys.map(k=>fetchKey(k).catch(()=>null)));
+  // Fire all requests; each one re-renders on arrival (see fetchKey).
+  // Host first so the dashboard paints real numbers immediately.
+  const ordered=[...keys].sort((a,b)=>(a==="host"?-1:b==="host"?1:0));
+  await Promise.allSettled(ordered.map(k=>fetchKey(k)));
   renderRoute();
   if(route==="logs"&&logSelection.id&&!logSelection.text) fetchLogs();
 }

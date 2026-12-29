@@ -118,6 +118,15 @@ Change the admin password with
 Manual deploys are unaffected: if the panel is down, your containers and
 `docker compose` workflow keep working exactly as before.
 
+## Changelog
+
+- **2.1.1** — Fix dashboard stuck on skeleton: each data source now renders
+  independently as it arrives, fetches time out after 4s with automatic
+  retry, and a failed host fetch shows an error state instead of an
+  endless skeleton.
+- **2.1.0** — Time-series charts with peaks (5m/15m/1h), dark mode,
+  background cache so view switching never waits on Docker.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
