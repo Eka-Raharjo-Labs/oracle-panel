@@ -1,0 +1,2120 @@
+#!/usr/bin/env python3
+#
+# panel.py - Oracle server panel (monitoring + Compose deploy layer)
+# Version: 2.0.0 (2026-12-29)
+#
+# Purpose:
+#   A small, dependency-free web panel for a single Docker host. It shows
+#   host metrics, containers, and Compose projects discovered under ~/srv,
+#   and can start/stop/restart containers and redeploy Compose projects.
+#
+# Design principles:
+#   - Compose files under ~/srv stay the source of truth. A panel redeploy
+#     runs exactly `docker compose pull && docker compose up -d` in the
+#     project directory, identical to doing it manually over SSH.
+#   - Manual CLI deploys keep working whether or not this panel is running.
+#   - Python 3 standard library only. No pip installs, no build step.
+#   - Binds to 127.0.0.1 by default. Set PANEL_BIND to your Tailscale/VPN
+#     address for remote access. Never bind to 0.0.0.0: controlling Docker
+#     is root-equivalent on the host.
+#   - Background sampler threads keep an in-memory cache (host 2s,
+#     containers 5s, projects 15s, storage 60s) so API responses and view
+#     switching never block on Docker.
+#
+# Configuration (environment variables, normally from /etc/oracle-panel.env):
+#   PANEL_BIND            Bind address        (default: 127.0.0.1; set to
+#                                             your Tailscale/VPN IP)
+#   PANEL_PORT            Bind port           (default: 8080)
+#   PANEL_PASSWORD_HASH   PBKDF2 password hash (required)
+#   PANEL_SESSION_SECRET  Session signing secret (required)
+#   PANEL_SRV_DIR         Projects root       (default: ~/srv)
+#   PANEL_AUDIT_LOG       Audit log path      (default: ~/srv/panel-data/audit.log,
+#                                             outside the git checkout)
+#   PANEL_DOCKER_SOCK     Docker socket       (default: /var/run/docker.sock)
+#
+# Usage:
+#   panel.py                  Run the panel server.
+#   panel.py hash-password    Read a password from stdin, print its hash.
+#   panel.py --help           Show this help.
+
+import base64
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+VERSION = "2.0.0"
+
+BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
+PORT = int(os.environ.get("PANEL_PORT", "8080"))
+PASSWORD_HASH = os.environ.get("PANEL_PASSWORD_HASH", "")
+SESSION_SECRET = os.environ.get("PANEL_SESSION_SECRET", "")
+SRV_DIR = Path(os.environ.get("PANEL_SRV_DIR", str(Path.home() / "srv"))).expanduser()
+AUDIT_LOG = Path(
+    os.environ.get("PANEL_AUDIT_LOG", str(SRV_DIR / "panel-data" / "audit.log"))
+).expanduser()
+DOCKER_SOCK = os.environ.get("PANEL_DOCKER_SOCK", "/var/run/docker.sock")
+
+SESSION_COOKIE = "panel_session"
+SESSION_TTL_SECONDS = 12 * 60 * 60
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCKOUT_SECONDS = 300
+SAMPLE_INTERVAL_SECONDS = 2
+HISTORY_SAMPLES = 150  # 5 minutes at 2s intervals
+COMPOSE_FILENAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+CONTAINER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def log(message):
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S %Z')}] {message}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Password hashing and sessions
+# ---------------------------------------------------------------------------
+
+def hash_password(password, iterations=600_000):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    return "pbkdf2_sha256${}${}${}".format(
+        iterations,
+        base64.b64encode(salt).decode(),
+        base64.b64encode(digest).decode(),
+    )
+
+
+def verify_password(password, stored):
+    try:
+        scheme, iterations, salt_b64, digest_b64 = stored.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        salt = base64.b64decode(salt_b64)
+        expected = base64.b64decode(digest_b64)
+        actual = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), salt, int(iterations)
+        )
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def _sign(value):
+    return hmac.new(
+        SESSION_SECRET.encode(), value.encode(), hashlib.sha256
+    ).hexdigest()
+
+
+def make_session():
+    expiry = str(int(time.time()) + SESSION_TTL_SECONDS)
+    nonce = secrets.token_hex(16)
+    payload = f"{expiry}.{nonce}"
+    return f"{payload}.{_sign(payload)}"
+
+
+def valid_session(cookie_value):
+    if not cookie_value:
+        return False
+    parts = cookie_value.split(".")
+    if len(parts) != 3:
+        return False
+    expiry, nonce, signature = parts
+    if not hmac.compare_digest(signature, _sign(f"{expiry}.{nonce}")):
+        return False
+    try:
+        return int(expiry) > int(time.time())
+    except ValueError:
+        return False
+
+
+def csrf_token(session_value):
+    return _sign(f"csrf:{session_value}")
+
+
+# Login rate limiting: {ip: (failure_count, locked_until_epoch)}
+_login_failures = {}
+_login_lock = threading.Lock()
+
+
+def login_locked(ip):
+    with _login_lock:
+        count, locked_until = _login_failures.get(ip, (0, 0))
+        return count >= LOGIN_MAX_FAILURES and time.time() < locked_until
+
+
+def record_login_failure(ip):
+    with _login_lock:
+        count, _ = _login_failures.get(ip, (0, 0))
+        count += 1
+        locked_until = (
+            time.time() + LOGIN_LOCKOUT_SECONDS if count >= LOGIN_MAX_FAILURES else 0
+        )
+        _login_failures[ip] = (count, locked_until)
+
+
+def clear_login_failures(ip):
+    with _login_lock:
+        _login_failures.pop(ip, None)
+
+
+# ---------------------------------------------------------------------------
+# Audit log
+# ---------------------------------------------------------------------------
+
+_audit_lock = threading.Lock()
+
+
+def audit(action, target, result):
+    line = "{} action={} target={} result={}\n".format(
+        time.strftime("%Y-%m-%dT%H:%M:%S%z"), action, target, result
+    )
+    try:
+        with _audit_lock:
+            AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with open(AUDIT_LOG, "a", encoding="utf-8") as fh:
+                fh.write(line)
+    except OSError as exc:
+        log(f"WARNING: cannot write audit log: {exc}")
+
+
+_AUDIT_LINE_RE = re.compile(
+    r"^(\S+) action=(\S+) target=(\S+) result=(\S+)\s*$"
+)
+
+
+def read_audit_entries(limit=100):
+    """Parse the audit log, newest first. Malformed lines are skipped."""
+    entries = []
+    try:
+        with open(AUDIT_LOG, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return entries
+    for line in reversed(lines):
+        match = _AUDIT_LINE_RE.match(line.strip())
+        if not match:
+            continue
+        timestamp, action, target, result = match.groups()
+        entries.append(
+            {
+                "timestamp": timestamp,
+                "action": action,
+                "target": target,
+                "result": result,
+            }
+        )
+        if len(entries) >= limit:
+            break
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Host metrics
+# ---------------------------------------------------------------------------
+
+def _read_cpu_times():
+    """Returns (total, idle, [(total, idle), ...] per core)."""
+    total = idle = 0
+    cores = []
+    with open("/proc/stat", encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("cpu "):
+                values = [int(v) for v in line.split()[1:]]
+                idle = values[3] + (values[4] if len(values) > 4 else 0)
+                total = sum(values)
+            elif re.match(r"cpu\d+ ", line):
+                values = [int(v) for v in line.split()[1:]]
+                core_idle = values[3] + (values[4] if len(values) > 4 else 0)
+                cores.append((sum(values), core_idle))
+    return total, idle, cores
+
+
+def _read_net_bytes():
+    rx = tx = 0
+    with open("/proc/net/dev", encoding="utf-8") as fh:
+        for line in fh.readlines()[2:]:
+            iface, _, rest = line.partition(":")
+            if iface.strip() == "lo":
+                continue
+            fields = rest.split()
+            rx += int(fields[0])
+            tx += int(fields[8])
+    return rx, tx
+
+
+def _read_meminfo():
+    info = {}
+    with open("/proc/meminfo", encoding="utf-8") as fh:
+        for line in fh:
+            key, _, rest = line.partition(":")
+            info[key] = int(rest.split()[0]) * 1024
+    return info
+
+
+_os_name_cache = None
+
+
+def _os_pretty_name():
+    global _os_name_cache
+    if _os_name_cache is None:
+        _os_name_cache = platform.system()
+        try:
+            with open("/etc/os-release", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("PRETTY_NAME="):
+                        _os_name_cache = line.split("=", 1)[1].strip().strip('"')
+                        break
+        except OSError:
+            pass
+    return _os_name_cache
+
+
+class HostSampler:
+    """Samples host metrics every few seconds, keeping a short history."""
+
+    def __init__(self):
+        self.history = deque(maxlen=HISTORY_SAMPLES)
+        self._prev_cpu = None
+        self._prev_cores = None
+        self._prev_net = None
+        self.updated_at = 0
+        self._prev_time = None
+        self._lock = threading.Lock()
+
+    def sample(self):
+        now = time.time()
+        cpu_total, cpu_idle, cpu_cores = _read_cpu_times()
+        net_rx, net_tx = _read_net_bytes()
+        cpu_pct = 0.0
+        rx_bps = tx_bps = 0.0
+        if self._prev_cpu is not None:
+            total_delta = cpu_total - self._prev_cpu[0]
+            idle_delta = cpu_idle - self._prev_cpu[1]
+            if total_delta > 0:
+                cpu_pct = max(0.0, min(100.0, 100.0 * (1 - idle_delta / total_delta)))
+            elapsed = max(now - self._prev_time, 0.001)
+            rx_bps = max(0.0, (net_rx - self._prev_net[0]) / elapsed)
+            tx_bps = max(0.0, (net_tx - self._prev_net[1]) / elapsed)
+        per_core_pct = []
+        if self._prev_cores and len(self._prev_cores) == len(cpu_cores):
+            for (tot, idl), (ptot, pidl) in zip(cpu_cores, self._prev_cores):
+                delta = tot - ptot
+                pct = 100.0 * (1 - (idl - pidl) / delta) if delta > 0 else 0.0
+                per_core_pct.append(round(max(0.0, min(100.0, pct)), 1))
+        self._prev_cpu = (cpu_total, cpu_idle)
+        self._prev_cores = cpu_cores
+        self._prev_net = (net_rx, net_tx)
+        self._prev_time = now
+
+        mem = _read_meminfo()
+        mem_total = mem.get("MemTotal", 0)
+        mem_available = mem.get("MemAvailable", 0)
+        mem_used = mem_total - mem_available
+        swap_total = mem.get("SwapTotal", 0)
+        swap_used = swap_total - mem.get("SwapFree", 0)
+        disk = shutil.disk_usage("/")
+        load1, load5, load15 = os.getloadavg()
+        with open("/proc/uptime", encoding="utf-8") as fh:
+            uptime = float(fh.read().split()[0])
+
+        snapshot = {
+            "time": int(now),
+            "hostname": socket.gethostname(),
+            "os": _os_pretty_name(),
+            "arch": platform.machine(),
+            "cpu_pct": round(cpu_pct, 1),
+            "cpu_count": os.cpu_count() or 1,
+            "cpu_per_core": per_core_pct,
+            "mem_total": mem_total,
+            "mem_used": mem_used,
+            "mem_available": mem_available,
+            "mem_free": mem.get("MemFree", 0),
+            "mem_cached": mem.get("Cached", 0),
+            "mem_buffers": mem.get("Buffers", 0),
+            "mem_pct": round(100.0 * mem_used / mem_total, 1) if mem_total else 0,
+            "swap_total": swap_total,
+            "swap_used": swap_used,
+            "disk_total": disk.total,
+            "disk_used": disk.used,
+            "disk_free": disk.free,
+            "disk_pct": round(100.0 * disk.used / disk.total, 1) if disk.total else 0,
+            "load": [round(load1, 2), round(load5, 2), round(load15, 2)],
+            "uptime_seconds": int(uptime),
+            "net_rx_bps": int(rx_bps),
+            "net_tx_bps": int(tx_bps),
+            "net_rx_total": net_rx,
+            "net_tx_total": net_tx,
+        }
+        with self._lock:
+            self.history.append(snapshot)
+            self.updated_at = now
+        return snapshot
+
+    def current(self):
+        with self._lock:
+            latest = self.history[-1] if self.history else None
+            history = list(self.history)
+        if latest is None:
+            latest = self.sample()
+            history = [latest]
+        age = time.time() - self.updated_at if self.updated_at else 999
+        return {
+            "current": latest,
+            "history": history,
+            "updated_at": int(self.updated_at),
+            "stale": age > SAMPLE_INTERVAL_SECONDS * 2.5,
+        }
+
+    def run_forever(self):
+        while True:
+            try:
+                self.sample()
+            except Exception as exc:  # keep sampling no matter what
+                log(f"WARNING: host sampling failed: {exc}")
+            time.sleep(SAMPLE_INTERVAL_SECONDS)
+
+
+SAMPLER = HostSampler()
+
+
+# ---------------------------------------------------------------------------
+# Docker Engine API over the unix socket
+# ---------------------------------------------------------------------------
+
+class DockerUnavailable(Exception):
+    pass
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=10):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def docker_request(method, path, timeout=10):
+    """Returns (status, body_bytes). Raises DockerUnavailable if no socket."""
+    if not os.path.exists(DOCKER_SOCK):
+        raise DockerUnavailable(f"Docker socket not found: {DOCKER_SOCK}")
+    conn = _UnixHTTPConnection(DOCKER_SOCK, timeout=timeout)
+    try:
+        conn.request(method, path, headers={"Host": "localhost"})
+        response = conn.getresponse()
+        return response.status, response.read()
+    except (OSError, http.client.HTTPException) as exc:
+        raise DockerUnavailable(f"Docker API unreachable: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def _container_stats(container_id):
+    try:
+        status, body = docker_request(
+            "GET", f"/containers/{quote(container_id)}/stats?stream=false"
+        )
+        if status != 200:
+            return None
+        stats = json.loads(body)
+    except (DockerUnavailable, ValueError):
+        return None
+
+    cpu_pct = 0.0
+    try:
+        cpu_delta = (
+            stats["cpu_stats"]["cpu_usage"]["total_usage"]
+            - stats["precpu_stats"]["cpu_usage"]["total_usage"]
+        )
+        system_delta = (
+            stats["cpu_stats"]["system_cpu_usage"]
+            - stats["precpu_stats"]["system_cpu_usage"]
+        )
+        online = stats["cpu_stats"].get("online_cpus") or len(
+            stats["cpu_stats"]["cpu_usage"].get("percpu_usage") or [1]
+        )
+        if system_delta > 0 and cpu_delta >= 0:
+            cpu_pct = (cpu_delta / system_delta) * online * 100.0
+    except (KeyError, TypeError):
+        pass
+
+    mem_used = 0
+    mem_limit = 0
+    try:
+        mem = stats.get("memory_stats", {})
+        mem_used = mem.get("usage", 0)
+        # Subtract page cache the way `docker stats` does.
+        cache = (mem.get("stats") or {}).get("inactive_file") or (
+            mem.get("stats") or {}
+        ).get("cache", 0)
+        mem_used = max(0, mem_used - cache)
+        mem_limit = mem.get("limit", 0)
+    except (AttributeError, TypeError):
+        pass
+
+    return {
+        "cpu_pct": round(cpu_pct, 2),
+        "mem_used": mem_used,
+        "mem_limit": mem_limit,
+        "mem_pct": round(100.0 * mem_used / mem_limit, 2) if mem_limit else 0,
+    }
+
+
+def list_containers():
+    status, body = docker_request("GET", "/containers/json?all=1")
+    if status != 200:
+        raise DockerUnavailable(f"Docker API returned HTTP {status}")
+    raw = json.loads(body)
+    containers = []
+    for item in raw:
+        names = item.get("Names") or [""]
+        name = names[0].lstrip("/")
+        status_text = item.get("Status", "")
+        health = None
+        match = re.search(r"\((healthy|unhealthy|health: starting)\)", status_text)
+        if match:
+            health = match.group(1).replace("health: ", "")
+        ports = []
+        seen = set()
+        for port in item.get("Ports") or []:
+            private = port.get("PrivatePort")
+            public = port.get("PublicPort")
+            ip = port.get("IP", "")
+            proto = port.get("Type", "tcp")
+            if public:
+                label = f"{ip}:{public}->{private}/{proto}" if ip else f"{public}->{private}/{proto}"
+            else:
+                label = f"{private}/{proto}"
+            if label not in seen:
+                seen.add(label)
+                ports.append(label)
+        labels = item.get("Labels") or {}
+        containers.append(
+            {
+                "id": item.get("Id", "")[:12],
+                "name": name,
+                "image": item.get("Image", ""),
+                "state": item.get("State", ""),
+                "status": status_text,
+                "health": health,
+                "ports": ports,
+                "created": item.get("Created"),
+                "compose_project": labels.get("com.docker.compose.project"),
+                "compose_service": labels.get("com.docker.compose.service"),
+                "stats": None,
+            }
+        )
+    running = [c for c in containers if c["state"] == "running"]
+    if running:
+        with ThreadPoolExecutor(max_workers=min(8, len(running))) as pool:
+            results = list(pool.map(lambda c: _container_stats(c["id"]), running))
+        for container, stats in zip(running, results):
+            container["stats"] = stats
+    containers.sort(key=lambda c: (c["state"] != "running", c["name"]))
+    return containers
+
+
+def container_action(container_id, action):
+    if action not in ("start", "stop", "restart"):
+        raise ValueError(f"Unsupported action: {action}")
+    timeout = 30 if action in ("stop", "restart") else 10
+    path = f"/containers/{quote(container_id)}/{action}"
+    if action in ("stop", "restart"):
+        path += "?t=10"
+    status, body = docker_request("POST", path, timeout=timeout)
+    if status in (204, 304):
+        return True, "ok" if status == 204 else "already in desired state"
+    message = body.decode("utf-8", "replace").strip()
+    try:
+        message = json.loads(message).get("message", message)
+    except ValueError:
+        pass
+    return False, f"Docker API HTTP {status}: {message}"
+
+
+def container_logs(container_id, tail=200):
+    path = (
+        f"/containers/{quote(container_id)}/logs"
+        f"?stdout=1&stderr=1&tail={int(tail)}&timestamps=0"
+    )
+    status, body = docker_request("GET", path, timeout=15)
+    if status != 200:
+        raise DockerUnavailable(f"Docker API returned HTTP {status} for logs")
+    return _demux_docker_logs(body)
+
+
+def _demux_docker_logs(body):
+    """Strip Docker's 8-byte multiplexed stream headers when present."""
+    out = []
+    pos = 0
+    while pos + 8 <= len(body):
+        stream_type = body[pos]
+        if stream_type not in (0, 1, 2) or body[pos + 1 : pos + 4] != b"\x00\x00\x00":
+            break
+        length = int.from_bytes(body[pos + 4 : pos + 8], "big")
+        chunk = body[pos + 8 : pos + 8 + length]
+        if len(chunk) < length:
+            break
+        out.append(chunk)
+        pos += 8 + length
+    if out and pos >= len(body) - 8:
+        return b"".join(out).decode("utf-8", "replace")
+    return body.decode("utf-8", "replace")
+
+
+def docker_storage():
+    """Disk breakdown from Docker /system/df.
+
+    Returns None when Docker is unreachable; callers must then show only
+    host disk used/free and never invent segment sizes. Called only from
+    the background cache sampler, never in the request path.
+    """
+    try:
+        status, body = docker_request("GET", "/system/df", timeout=20)
+        if status != 200:
+            return None
+        df = json.loads(body)
+    except (DockerUnavailable, ValueError):
+        return None
+    images = sum(img.get("Size", 0) or 0 for img in df.get("Images") or [])
+    volumes = sum(
+        ((vol.get("UsageData") or {}).get("Size", 0) or 0)
+        for vol in df.get("Volumes") or []
+    )
+    containers_rw = sum(c.get("SizeRw", 0) or 0 for c in df.get("Containers") or [])
+    build_cache = sum(c.get("Size", 0) or 0 for c in df.get("BuildCache") or [])
+    return {
+        "images": images,
+        "images_count": len(df.get("Images") or []),
+        "volumes": volumes,
+        "volumes_count": len(df.get("Volumes") or []),
+        "containers_rw": containers_rw,
+        "containers_count": len(df.get("Containers") or []),
+        "build_cache": build_cache,
+        "build_cache_count": len(df.get("BuildCache") or []),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Compose projects and background jobs
+# ---------------------------------------------------------------------------
+
+def _project_name(compose_file):
+    try:
+        with open(compose_file, encoding="utf-8") as fh:
+            for line in fh:
+                match = re.match(r"^name:\s*['\"]?([A-Za-z0-9_.-]+)['\"]?\s*$", line)
+                if match:
+                    return match.group(1)
+                if re.match(r"^\S", line) and not line.startswith("#"):
+                    # Keep scanning only the top-level preamble.
+                    if line.startswith("services:"):
+                        break
+    except OSError:
+        pass
+    return re.sub(r"[^a-z0-9_-]", "", compose_file.parent.name.lower()) or compose_file.parent.name
+
+
+def discover_projects():
+    projects = []
+    if not SRV_DIR.is_dir():
+        return projects
+    for root, dirs, files in os.walk(SRV_DIR):
+        root_path = Path(root)
+        depth = len(root_path.relative_to(SRV_DIR).parts)
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        if depth >= 3:
+            dirs[:] = []
+        for filename in COMPOSE_FILENAMES:
+            if filename in files:
+                compose_file = root_path / filename
+                rel = str(root_path.relative_to(SRV_DIR))
+                projects.append(
+                    {
+                        "key": base64.urlsafe_b64encode(rel.encode()).decode(),
+                        "name": _project_name(compose_file),
+                        "dir_name": root_path.name,
+                        "path": str(root_path),
+                        "relative_path": rel,
+                        "compose_file": filename,
+                    }
+                )
+                break
+    projects.sort(key=lambda p: p["relative_path"])
+    return projects
+
+
+def find_project(key):
+    try:
+        rel = base64.urlsafe_b64decode(key.encode()).decode()
+    except (ValueError, UnicodeDecodeError):
+        return None
+    # Reject path traversal outside SRV_DIR.
+    candidate = (SRV_DIR / rel).resolve()
+    if SRV_DIR.resolve() not in candidate.parents and candidate != SRV_DIR.resolve():
+        return None
+    for project in discover_projects():
+        if project["relative_path"] == rel:
+            return project
+    return None
+
+
+class JobManager:
+    def __init__(self):
+        self.jobs = {}
+        self._lock = threading.Lock()
+
+    def start(self, project, action):
+        with self._lock:
+            for job in self.jobs.values():
+                if job["project"] == project["relative_path"] and job["status"] == "running":
+                    return None, "A job is already running for this project."
+            job_id = secrets.token_hex(6)
+            job = {
+                "id": job_id,
+                "project": project["relative_path"],
+                "action": action,
+                "status": "running",
+                "started_at": int(time.time()),
+                "finished_at": None,
+                "output": [],
+            }
+            self.jobs[job_id] = job
+        thread = threading.Thread(
+            target=self._run, args=(job, project, action), daemon=True
+        )
+        thread.start()
+        return job, None
+
+    def list_running(self):
+        with self._lock:
+            return [
+                {**job, "output": list(job["output"])}
+                for job in self.jobs.values()
+                if job["status"] == "running"
+            ]
+
+    def get(self, job_id):
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                return None
+            return {**job, "output": list(job["output"])}
+
+    def _append(self, job, line):
+        with self._lock:
+            job["output"].append(line.rstrip("\n"))
+            if len(job["output"]) > 500:
+                del job["output"][: len(job["output"]) - 500]
+
+    def _run(self, job, project, action):
+        compose = ["docker", "compose", "-f", project["compose_file"]]
+        if action == "redeploy":
+            commands = [compose + ["pull"], compose + ["up", "-d"]]
+        elif action == "up":
+            commands = [compose + ["up", "-d"]]
+        elif action == "down":
+            commands = [compose + ["down"]]
+        else:
+            commands = []
+        audit(f"project.{action}", project["relative_path"], "started")
+        success = True
+        for command in commands:
+            self._append(job, f"$ {' '.join(command)}  (in {project['path']})")
+            try:
+                proc = subprocess.Popen(
+                    command,
+                    cwd=project["path"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    self._append(job, line)
+                return_code = proc.wait()
+            except OSError as exc:
+                self._append(job, f"ERROR: cannot run docker compose: {exc}")
+                return_code = 1
+            if return_code != 0:
+                self._append(job, f"Command failed with exit code {return_code}.")
+                success = False
+                break
+        with self._lock:
+            job["status"] = "succeeded" if success else "failed"
+            job["finished_at"] = int(time.time())
+        audit(
+            f"project.{action}",
+            project["relative_path"],
+            "succeeded" if success else "failed",
+        )
+        refresh_caches_soon()
+
+
+JOBS = JobManager()
+
+
+# ---------------------------------------------------------------------------
+# Background cache: API responses never block on Docker
+# ---------------------------------------------------------------------------
+
+class BackgroundCache:
+    """Periodically refreshes a producer's result in a daemon thread.
+
+    get() returns instantly with the last good data plus updated_at/stale/
+    error metadata. Producer failures keep the last good value.
+    """
+
+    def __init__(self, name, interval, producer):
+        self.name = name
+        self.interval = interval
+        self.producer = producer
+        self._data = None
+        self._updated_at = 0.0
+        self._error = None
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+
+    def refresh_now(self):
+        self._wake.set()
+
+    def _refresh(self):
+        try:
+            data = self.producer()
+            error = data.get("error") if isinstance(data, dict) else None
+        except Exception as exc:  # keep last good data, note the error
+            data, error = None, str(exc)
+        with self._lock:
+            if data is not None:
+                self._data = data
+                self._updated_at = time.time()
+            self._error = error
+
+    def run_forever(self):
+        while True:
+            self._refresh()
+            self._wake.wait(self.interval)
+            self._wake.clear()
+
+    def get(self):
+        with self._lock:
+            data, updated_at, error = self._data, self._updated_at, self._error
+        age = time.time() - updated_at if updated_at else 999
+        result = dict(data) if isinstance(data, dict) else {"data": data}
+        result["updated_at"] = int(updated_at)
+        result["stale"] = data is None or age > self.interval * 2.5
+        if error and "error" not in result:
+            result["error"] = error
+        return result
+
+
+def _produce_containers():
+    try:
+        return {"containers": list_containers()}
+    except DockerUnavailable as exc:
+        return {"containers": [], "error": str(exc)}
+
+
+def _produce_projects():
+    projects = discover_projects()
+    entries = read_audit_entries(limit=200)
+    for project in projects:
+        project["last_deployment"] = next(
+            (
+                e
+                for e in entries
+                if e["target"] == project["relative_path"]
+                and e["action"].startswith("project.")
+                and e["result"] != "started"
+            ),
+            None,
+        )
+    return {"projects": projects}
+
+
+def _produce_storage():
+    host = SAMPLER.current()["current"]
+    return {
+        "disk_total": host["disk_total"],
+        "disk_used": host["disk_used"],
+        "disk_free": host.get("disk_free", 0),
+        "docker": docker_storage(),
+    }
+
+
+def _produce_deployments():
+    return {
+        "entries": read_audit_entries(limit=100),
+        "running_jobs": JOBS.list_running(),
+    }
+
+
+CONTAINERS_CACHE = BackgroundCache("containers", 5, _produce_containers)
+PROJECTS_CACHE = BackgroundCache("projects", 15, _produce_projects)
+STORAGE_CACHE = BackgroundCache("storage", 60, _produce_storage)
+DEPLOYMENTS_CACHE = BackgroundCache("deployments", 10, _produce_deployments)
+ALL_CACHES = (CONTAINERS_CACHE, PROJECTS_CACHE, STORAGE_CACHE, DEPLOYMENTS_CACHE)
+
+
+def refresh_caches_soon():
+    for cache in ALL_CACHES:
+        cache.refresh_now()
+
+
+# ---------------------------------------------------------------------------
+# Frontend (embedded)
+# ---------------------------------------------------------------------------
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oracle Panel - Sign in</title>
+<script>
+(function(){try{var t=localStorage.getItem("panel-theme");
+if(t!=="dark"&&t!=="light")t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";
+document.documentElement.dataset.theme=t;}catch(e){document.documentElement.dataset.theme="light";}})();
+</script>
+<style>
+  :root{--bg:#f4f6f8;--card:#fff;--border:#e1e7ee;--text:#17233b;--muted:#8a94a6;
+        --input:#fbfcfd;--btn:#17233b;--btn-hover:#24334f}
+  [data-theme="dark"]{--bg:#0b0f14;--card:#10161f;--border:#1e2936;--text:#e8eef4;
+        --muted:#7d8b9a;--input:#0e141c;--btn:#2f81f7;--btn-hover:#1f6feb}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);
+       color:var(--text);font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:34px;
+        width:min(360px,92vw);box-shadow:0 8px 30px rgba(23,35,59,.06)}
+  .brand{display:flex;align-items:center;gap:11px;margin-bottom:22px}
+  .logo{width:36px;height:36px;border-radius:10px;background:#17233b;color:#fff;
+        display:grid;place-items:center;font-weight:700;font-size:17px;position:relative}
+  .logo::after{content:"";position:absolute;right:4px;bottom:4px;width:9px;height:9px;
+        border-radius:3px;background:#5bc8d8}
+  h1{font-size:18px;margin:0;line-height:1.15}
+  .brand p{color:var(--muted);font-size:12.5px;margin:2px 0 0}
+  label{display:block;font-size:13px;color:var(--muted);margin-bottom:6px;font-weight:600}
+  input{width:100%;background:var(--input);border:1px solid var(--border);border-radius:10px;
+        color:var(--text);padding:11px 13px;font-size:15px}
+  input:focus{outline:2px solid #bcd3f5;border-color:#3b82f6}
+  button{width:100%;margin-top:16px;background:var(--btn);border:0;border-radius:10px;
+         color:#fff;padding:12px;font-size:15px;font-weight:600;cursor:pointer}
+  button:hover{background:var(--btn-hover)}
+  .error{background:#fdecec;border:1px solid #f5c6c6;color:#b42318;border-radius:10px;
+         padding:10px 12px;font-size:14px;margin-bottom:16px}
+  .hint{color:var(--muted);font-size:12px;text-align:center;margin:16px 0 0}
+</style></head><body>
+<form class="card" method="post" action="/login">
+  <div class="brand"><span class="logo">O</span>
+    <span><h1>Oracle Panel</h1><p>server administration</p></span></div>
+  __ERROR__
+  <label for="password">Admin password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
+  <button type="submit">Sign in</button>
+  <p class="hint">Access is restricted to your Tailscale network.</p>
+</form>
+</body></html>
+"""
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oracle Panel</title>
+<script>
+(function(){try{var t=localStorage.getItem("panel-theme");
+if(t!=="dark"&&t!=="light")t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";
+document.documentElement.dataset.theme=t;}catch(e){document.documentElement.dataset.theme="light";}})();
+</script>
+<style>
+  :root{--bg:#f4f6f8;--main:#f7f9fb;--side:#fbfcfd;--card:#fff;--border:#e1e7ee;
+        --border2:#e4e9ef;--text:#17233b;--muted:#8a94a6;--muted2:#5b6b7f;
+        --navy:#17233b;--blue:#3b82f6;--cyan:#5bc8d8;--green:#1d9d4e;
+        --green-bg:#e4f6e9;--amber:#d97706;--amber-bg:#fdf0dc;--red:#dc2626;
+        --red-bg:#fdecec;--orange:#f59e0b;--hover:#f0f3f7;--active:#eef2f7;
+        --chip:#eef1f5;--strip:#f2f6fb;--track:#edf0f4;--line:#edf0f4;
+        --input-border:#dde3ea;--tick-off:#e2f2e6;--info-bg:#e8f1fd}
+  [data-theme="dark"]{--bg:#0b0f14;--main:#0b0f14;--side:#0e141c;--card:#10161f;
+        --border:#1e2936;--border2:#1e2936;--text:#e8eef4;--muted:#7d8b9a;
+        --muted2:#a7b4c2;--navy:#2f81f7;--green:#3fb950;--green-bg:#12351c;
+        --amber:#e3a008;--amber-bg:#3a2f10;--red:#ff7b72;--red-bg:#3d1d1d;
+        --hover:#161e29;--active:#1a2330;--chip:#1a2330;--strip:#121a24;
+        --track:#1a2330;--line:#1c2634;--input-border:#26303d;--tick-off:#17301f;
+        --info-bg:#12283f}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px}
+  a{color:inherit;text-decoration:none}
+  button{font-family:inherit;background:var(--card);border:1px solid var(--input-border);color:var(--text);
+         border-radius:9px;padding:7px 13px;font-size:13px;font-weight:600;cursor:pointer}
+  button:hover{border-color:var(--muted);background:var(--hover)}
+  button.primary{background:var(--navy);border-color:var(--navy);color:#fff}
+  button.primary:hover{filter:brightness(1.12)}
+  button.danger:hover{border-color:var(--red);color:var(--red);background:var(--red-bg)}
+  button:disabled{opacity:.5;cursor:default}
+  input,select{font-family:inherit;background:var(--card);border:1px solid var(--input-border);border-radius:9px;
+        color:var(--text);padding:8px 12px;font-size:13.5px}
+  input:focus,select:focus{outline:2px solid #bcd3f5;border-color:var(--blue)}
+  .layout{display:flex;min-height:100vh}
+  /* Sidebar */
+  aside{width:190px;flex:0 0 190px;background:var(--side);border-right:1px solid var(--border2);
+        padding:20px 16px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+  .brand{display:flex;align-items:center;gap:10px;padding-bottom:18px;border-bottom:1px solid var(--border2)}
+  .logo{width:32px;height:32px;flex:0 0 32px;border-radius:9px;background:var(--navy);color:#fff;
+        display:grid;place-items:center;font-weight:700;position:relative}
+  .logo::after{content:"";position:absolute;right:3px;bottom:3px;width:8px;height:8px;
+        border-radius:3px;background:var(--cyan)}
+  .brand strong{font-size:16px}
+  nav{display:flex;flex-direction:column;gap:3px;margin-top:18px}
+  nav a{display:flex;align-items:center;gap:10px;color:var(--muted);border-radius:8px;
+        padding:9px 10px;font-size:14px}
+  nav a .glyph{width:16px;text-align:center;font-size:13px}
+  nav a:hover{background:var(--hover);color:var(--muted2)}
+  nav a.active{background:var(--active);color:var(--text);font-weight:600}
+  .side-foot{margin-top:auto;border-top:1px solid var(--border2);padding-top:14px}
+  .side-foot strong{font-size:13px}
+  .side-foot .specs{color:var(--muted);font-size:12px;margin:3px 0 9px;line-height:1.5}
+  .idle-line{font-size:12px;color:var(--muted)}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green)}
+  .dot.amber{background:var(--orange)}
+  /* Main */
+  main{flex:1;min-width:0;padding:22px 24px 40px;background:var(--main)}
+  .view{display:none;max-width:1180px;margin:0 auto}
+  .view.active{display:block}
+  .page-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  .page-head h2{font-size:15px;margin:0}
+  .page-head .spacer{flex:1}
+  .live{color:var(--muted);font-size:12.5px}
+  .hero-title{font-size:24px;font-weight:700;letter-spacing:-.01em;margin:22px 0 4px}
+  .hero-sub{color:var(--muted);font-size:13.5px;margin-bottom:18px}
+  .grid{display:grid;gap:14px}
+  .grid-2-1{grid-template-columns:2fr 1fr}
+  .grid-3{grid-template-columns:repeat(3,1fr)}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px}
+  .card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .card-head strong{font-size:14.5px}
+  .card-head .spacer{flex:1}
+  .chip{background:var(--chip);color:var(--muted2);border-radius:6px;padding:3px 8px;font-size:12px}
+  .badge{border-radius:6px;padding:2px 8px;font-size:11px;font-weight:700;letter-spacing:.02em}
+  .badge.good{background:var(--green-bg);color:var(--green)}
+  .badge.warn{background:var(--amber-bg);color:var(--amber)}
+  .badge.bad{background:var(--red-bg);color:var(--red)}
+  .badge.neutral{background:var(--chip);color:var(--muted2)}
+  .muted{color:var(--muted)} .small{font-size:12.5px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+  /* Storage */
+  .segbar{display:flex;height:26px;border-radius:7px;overflow:hidden;background:var(--track);margin-top:8px}
+  .segbar span{display:block;height:100%}
+  .legend{display:flex;gap:22px;flex-wrap:wrap;margin-top:12px;font-size:12.5px}
+  .legend .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
+  .legend .amt{color:var(--muted);margin-left:15px}
+  .action-strip{display:flex;align-items:center;gap:12px;background:var(--strip);border-radius:11px;
+        padding:13px 15px;margin-top:16px;flex-wrap:wrap}
+  .action-strip .grow{flex:1;min-width:180px}
+  .action-strip strong{display:block;font-size:13.5px}
+  .action-strip .sub{color:var(--muted);font-size:12.5px}
+  /* Memory chart */
+  .mem-nums{display:flex;gap:34px;margin:16px 0 6px}
+  .mem-nums .lab{color:var(--muted);font-size:12.5px}
+  .mem-nums .val{font-size:17px;font-weight:700;margin-left:15px}
+  canvas.chart{width:100%;height:92px;display:block}
+  .chart-axis{display:flex;color:var(--muted);font-size:11px}
+  .chart-axis .spacer{flex:1}
+  /* CPU ticks */
+  .cpu-row{display:flex;align-items:center;gap:16px;margin:14px 0}
+  .cpu-big{font-size:36px;font-weight:700;letter-spacing:-.02em}
+  .ticks{display:flex;gap:3px;flex:1}
+  .ticks i{flex:1;height:30px;border-radius:2px;background:var(--tick-off)}
+  .ticks i.on{background:#22c55e}
+  .ticks i.on.hot{background:var(--orange)}
+  .kv{border-top:1px solid var(--line);padding-top:11px;display:grid;gap:8px;font-size:13px}
+  .kv .row{display:flex;gap:12px}
+  .kv .k{color:var(--muted)} .kv .v{margin-left:auto;font-weight:600;text-align:right}
+  /* Container list */
+  .clist{display:grid;gap:11px;margin-top:15px}
+  .crow{display:flex;align-items:center;gap:10px;min-width:0}
+  .cicon{width:32px;height:32px;flex:0 0 32px;border-radius:8px;display:grid;
+         place-items:center;font-weight:700;font-size:12px}
+  .crow .meta{min-width:0;flex:1}
+  .crow .meta strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .crow .meta .sub{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .state{font-size:12.5px;font-weight:600}
+  .state.healthy,.state.running{color:var(--green)}
+  .state.unhealthy,.state.exited,.state.dead{color:var(--red)}
+  .state.starting,.state.created,.state.paused{color:var(--amber)}
+  /* Recommendations */
+  .recs{display:grid;gap:13px;margin-top:15px;font-size:13px}
+  .rec{display:flex;gap:10px}
+  .rec .ric{width:26px;height:26px;flex:0 0 26px;border-radius:8px;display:grid;
+            place-items:center;font-weight:700}
+  .rec strong{display:block}
+  .rec .sub{color:var(--muted)}
+  /* Tables / full lists */
+  .toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:18px 0 14px}
+  .toolbar .spacer{flex:1}
+  .toolbar input[type=search]{min-width:min(280px,80vw)}
+  .full-card{background:var(--card);border:1px solid var(--border);border-radius:14px;overflow:hidden}
+  .full-row{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .full-row:last-child{border-bottom:0}
+  .full-row .meta{min-width:170px;flex:1}
+  .full-row .meta strong{display:block}
+  .full-row .meta .sub{color:var(--muted);font-size:12.5px}
+  .stat-cols{display:flex;gap:20px;font-size:13px;color:var(--muted2)}
+  .stat-cols strong{color:var(--text)}
+  .actions{display:flex;gap:7px;flex-wrap:wrap}
+  .empty{color:var(--muted);padding:26px 18px;text-align:center;background:var(--card);
+         border:1px solid var(--border);border-radius:14px}
+  .error-box{background:var(--red-bg);border:1px solid var(--red);color:var(--red);
+        border-radius:12px;padding:14px 16px;margin-bottom:14px}
+  /* Deployments */
+  .timeline{display:grid;gap:0}
+  .trow{display:flex;gap:12px;padding:13px 18px;border-bottom:1px solid var(--line);align-items:flex-start;flex-wrap:wrap}
+  .trow:last-child{border-bottom:0}
+  .trow .when{color:var(--muted);font-size:12.5px;min-width:150px}
+  .trow .what{flex:1;min-width:200px}
+  .running-banner{background:var(--info-bg);border:1px solid var(--blue);color:var(--blue);border-radius:12px;
+        padding:13px 16px;margin-bottom:14px;font-size:13.5px}
+  /* Logs */
+  .log-term{background:#10161f;color:#d6e2ee;border-radius:14px;padding:16px;
+        font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;
+        line-height:1.55;white-space:pre-wrap;word-break:break-word;
+        height:min(62vh,640px);overflow:auto}
+  .toggle{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--muted2);cursor:pointer}
+  /* Settings */
+  .settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px}
+  /* Modal + toast */
+  .modal-backdrop{position:fixed;inset:0;background:rgba(23,35,59,.45);display:none;
+        align-items:center;justify-content:center;padding:20px;z-index:30}
+  .modal-backdrop.open{display:flex}
+  .modal{background:var(--card);border-radius:16px;width:min(920px,100%);max-height:86vh;
+        display:flex;flex-direction:column;overflow:hidden}
+  .modal-head{display:flex;align-items:center;gap:12px;padding:16px 20px;border-bottom:1px solid var(--line)}
+  .modal-head strong{font-size:15px}
+  .modal pre{margin:0;padding:18px 20px;overflow:auto;background:#10161f;color:#d6e2ee;
+        font-family:ui-monospace,Menlo,monospace;font-size:12.5px;line-height:1.55;
+        white-space:pre-wrap;word-break:break-word;min-height:200px}
+  #toast{position:fixed;bottom:20px;right:20px;background:#17233b;color:#fff;
+        border-radius:11px;padding:12px 16px;display:none;max-width:min(440px,90vw);z-index:40;
+        box-shadow:0 10px 30px rgba(23,35,59,.25);font-size:13.5px}
+  #toast.error{background:#b42318}
+  .skeleton{border-radius:14px;background:linear-gradient(100deg,var(--track) 40%,var(--hover) 50%,var(--track) 60%);
+        background-size:200% 100%;animation:shimmer 1.2s infinite;min-height:120px}
+  @keyframes shimmer{to{background-position:-200% 0}}
+  .theme-toggle{display:flex;gap:6px;margin:14px 0 4px}
+  .theme-toggle button{flex:1;padding:7px 0;font-size:12.5px}
+  .theme-toggle button.on{background:var(--active);border-color:var(--muted);font-weight:700}
+  .detail-rows{margin-top:12px}
+  @media(max-width:1020px){.grid-3{grid-template-columns:1fr 1fr}.grid-2-1{grid-template-columns:1fr}}
+  @media(max-width:860px){
+    .layout{flex-direction:column}
+    aside{width:100%;flex:none;height:auto;position:static;padding:14px 16px;
+          border-right:0;border-bottom:1px solid var(--border2)}
+    .brand{border-bottom:0;padding-bottom:10px}
+    nav{flex-direction:row;overflow-x:auto;margin-top:6px;padding-bottom:4px}
+    nav a{white-space:nowrap}
+    .side-foot{display:none}
+    main{padding:18px 16px 36px}
+    .grid-3,.settings-grid{grid-template-columns:1fr}
+  }
+</style></head><body>
+<div class="layout">
+<aside>
+  <div class="brand"><span class="logo">O</span><strong>Oracle Panel</strong></div>
+  <nav id="main-nav">
+    <a href="#/dashboard" data-route="dashboard"><span class="glyph">▦</span>Dashboard</a>
+    <a href="#/containers" data-route="containers"><span class="glyph">▤</span>Containers</a>
+    <a href="#/projects" data-route="projects"><span class="glyph">▣</span>Projects</a>
+    <a href="#/deployments" data-route="deployments"><span class="glyph">↥</span>Deployments</a>
+    <a href="#/logs" data-route="logs"><span class="glyph">☰</span>Logs</a>
+    <a href="#/settings" data-route="settings"><span class="glyph">⚙</span>Settings</a>
+  </nav>
+  <div class="theme-toggle" role="group" aria-label="Theme">
+    <button id="theme-light" data-theme-set="light">Light</button>
+    <button id="theme-dark" data-theme-set="dark">Dark</button>
+  </div>
+  <div class="side-foot">
+    <strong id="side-host">Server</strong>
+    <div class="specs" id="side-specs">Loading server info…</div>
+    <div class="idle-line" id="side-idle"></div>
+  </div>
+</aside>
+<main>
+  <section class="view" id="view-dashboard"></section>
+  <section class="view" id="view-containers"></section>
+  <section class="view" id="view-projects"></section>
+  <section class="view" id="view-deployments"></section>
+  <section class="view" id="view-logs"></section>
+  <section class="view" id="view-settings"></section>
+</main>
+</div>
+<div class="modal-backdrop" id="modal-backdrop">
+  <div class="modal">
+    <div class="modal-head"><strong id="modal-title"></strong>
+      <span style="flex:1"></span><button id="modal-close">Close</button></div>
+    <pre id="modal-body">Loading…</pre>
+  </div>
+</div>
+<div id="toast"></div>
+<script>
+const CSRF = "__CSRF__";
+const ROUTES = ["dashboard","containers","projects","deployments","logs","settings"];
+const TITLES = {dashboard:"Dashboard",containers:"Containers",projects:"Projects",
+                deployments:"Deployments",logs:"Logs",settings:"Settings"};
+let route = "dashboard";
+let cache = {host:null, containers:null, projects:null, storage:null,
+             deployments:null, settings:null};
+let containerFilter = "";
+let logSelection = {id:"", name:"", tail:200, auto:false, text:"", error:""};
+let refreshTimer = null;
+
+function esc(value){
+  return String(value ?? "").replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function fmtBytes(bytes){
+  if(!bytes) return "0 B";
+  const units=["B","KiB","MiB","GiB","TiB"]; let i=0, n=Number(bytes);
+  while(n>=1024 && i<units.length-1){n/=1024;i++;}
+  return (n>=100?n.toFixed(0):n.toFixed(1))+" "+units[i];
+}
+function fmtGB(bytes){ return (Number(bytes||0)/1e9).toFixed(1)+" GB"; }
+function fmtUptime(seconds){
+  seconds=Number(seconds||0);
+  const d=Math.floor(seconds/86400), h=Math.floor(seconds%86400/3600),
+        m=Math.floor(seconds%3600/60);
+  if(d) return d+"d "+h+"h";
+  if(h) return h+"h "+m+"m";
+  return m+"m";
+}
+function fmtWhen(ts){
+  const d=new Date(ts); if(isNaN(d)) return String(ts||"");
+  return d.toLocaleString([], {day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});
+}
+async function api(path){
+  const r=await fetch(path);
+  if(r.status===401){location.href="/";throw new Error("Session expired");}
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  return r.json();
+}
+async function post(path){
+  const r=await fetch(path,{method:"POST",headers:{"X-CSRF-Token":CSRF}});
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(data.error||("HTTP "+r.status));
+  return data;
+}
+let toastTimer=null;
+function toast(message,isError){
+  const el=document.getElementById("toast");
+  el.textContent=message; el.className=isError?"error":""; el.style.display="block";
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>{el.style.display="none";},4200);
+}
+function applyThemeButtons(){
+  const t=document.documentElement.dataset.theme||"light";
+  document.querySelectorAll("[data-theme-set]").forEach(b=>
+    b.classList.toggle("on",b.dataset.themeSet===t));
+}
+document.querySelectorAll("[data-theme-set]").forEach(b=>
+  b.addEventListener("click",()=>{
+    document.documentElement.dataset.theme=b.dataset.themeSet;
+    try{localStorage.setItem("panel-theme",b.dataset.themeSet);}catch(e){}
+    applyThemeButtons();
+    if(route==="dashboard") drawMemChart();
+  }));
+applyThemeButtons();
+function serviceIcon(name,image){
+  const key=(name+" "+image).toLowerCase();
+  if(key.includes("postgres")) return {t:"Pg",bg:"#e8f1fd",fg:"#2563eb"};
+  if(key.includes("mysql")||key.includes("maria")) return {t:"My",bg:"#fdf3e0",fg:"#d97706"};
+  if(key.includes("redis")) return {t:"Re",bg:"#fdecec",fg:"#dc2626"};
+  if(key.includes("mongo")) return {t:"Mo",bg:"#e4f6e9",fg:"#1d9d4e"};
+  if(key.includes("nginx")||key.includes("caddy")) return {t:"Ng",bg:"#e4f6e9",fg:"#15803d"};
+  const clean=(name||"?").replace(/[^a-zA-Z0-9]/g,"");
+  return {t:(clean.slice(0,2)||"?").replace(/^./,c=>c.toUpperCase()),
+          bg:"#eef2f7",fg:"#5b6b7f"};
+}
+function stateLabel(c){ return c.health || c.state || "unknown"; }
+function stateBadge(c){
+  const s=stateLabel(c);
+  const cls=(s==="healthy"||s==="running")?"good":
+            (s==="unhealthy"||s==="exited"||s==="dead")?"bad":"warn";
+  return '<span class="badge '+cls+'">'+esc(s.toUpperCase())+"</span>";
+}
+function pageHead(title,extra){
+  return '<div class="page-head"><h2>'+esc(title)+'</h2><span class="spacer"></span>'+
+         '<span class="live" id="live-updated"></span>'+(extra||"")+"</div>";
+}
+function markUpdated(){
+  const el=document.getElementById("live-updated");
+  if(el) el.textContent="Live · updated "+new Date().toLocaleTimeString();
+}
+
+/* ---------------- Dashboard ---------------- */
+function renderDashboard(){
+  const el=document.getElementById("view-dashboard");
+  const host=cache.host, cur=host?host.current:null;
+  const containers=cache.containers?cache.containers.containers:[];
+  const projects=cache.projects?cache.projects.projects:[];
+  if(!cur){ el.innerHTML=pageHead("Dashboard Overview")+
+    '<div class="grid grid-2-1" style="margin-top:18px"><div class="skeleton"></div><div class="skeleton"></div></div>'+
+    '<div class="grid grid-3" style="margin-top:14px"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>'; return; }
+
+  const st=cache.storage;
+  let storageCard="";
+  if(st){
+    const total=st.disk_total, used=st.disk_used, free=Math.max(0,total-used);
+    let segments, legend;
+    if(st.docker){
+      const images=st.docker.images, volumes=st.docker.volumes;
+      const other=Math.max(0,used-images-volumes-st.docker.containers_rw-st.docker.build_cache);
+      const parts=[
+        {label:"System & other",bytes:other,color:"#3b82f6"},
+        {label:"Docker images ("+(st.docker.images_count||0)+")",bytes:images,color:"#5bc8d8"},
+        {label:"Volumes ("+(st.docker.volumes_count||0)+")",bytes:volumes,color:"#a78bfa"},
+        {label:"Container layers",bytes:st.docker.containers_rw||0,color:"#f59e0b"},
+        {label:"Build cache",bytes:st.docker.build_cache||0,color:"#f472b6"},
+        {label:"Free",bytes:free,color:"#c9d4e0"}];
+      segments=parts.map(p=>'<span style="width:'+(100*p.bytes/total).toFixed(2)+'%;background:'+p.color+'"></span>').join("");
+      legend=parts.map(p=>'<span><span class="sw" style="background:'+p.color+'"></span>'+esc(p.label)+
+        '<br><span class="amt">'+fmtGB(p.bytes)+"</span></span>").join("");
+    }else{
+      segments='<span style="width:'+(100*used/total).toFixed(2)+'%;background:#3b82f6"></span>';
+      legend='<span><span class="sw" style="background:#3b82f6"></span>Used<br><span class="amt">'+fmtGB(used)+'</span></span>'+
+             '<span><span class="sw" style="background:#d5dbe3"></span>Free<br><span class="amt">'+fmtGB(free)+"</span></span>"+
+             '<span class="muted">Docker breakdown unavailable</span>';
+    }
+    const first=projects[0];
+    storageCard='<div class="card"><div class="card-head"><strong>Storage &amp; Volumes</strong>'+
+      '<span class="spacer"></span><span class="chip">'+fmtGB(used)+" / "+fmtGB(total)+' Used</span>'+
+      '<span class="chip">'+fmtGB(free)+' Free</span></div>'+
+      '<div style="font-weight:600;margin-top:16px">Boot volume</div>'+
+      '<div class="segbar">'+segments+'</div><div class="legend">'+legend+"</div>"+
+      '<div class="action-strip"><span class="logo" style="width:30px;height:30px;flex-basis:30px;font-size:13px">O</span>'+
+      '<span class="grow"><strong>'+(first?"Project "+esc(first.name)+" ready":"No projects yet")+"</strong>"+
+      '<span class="sub">'+(first?"Redeploy runs docker compose pull + up -d in ~/srv/"+esc(first.relative_path)+".":
+        "Add a Compose project under ~/srv and it appears here.")+"</span></span>"+
+      (first?'<button class="primary" data-project-action="redeploy" data-key="'+esc(first.key)+
+        '" data-name="'+esc(first.name)+'">Redeploy</button>':"")+
+      '<button data-goto="projects">Manage projects</button></div></div>';
+  }
+
+  const memBadge=cur.mem_pct<20?'<span class="badge warn">LOW USE</span>':
+                 cur.mem_pct<75?'<span class="badge good">MODERATE</span>':
+                 '<span class="badge bad">HIGH</span>';
+  const memoryCard='<div class="card"><div class="card-head"><strong>Memory &amp; Swap</strong>'+
+    '<span class="spacer"></span>'+memBadge+"</div>"+
+    '<div class="mem-nums"><span><span style="color:#f59e0b">●</span> <span class="lab">RAM Used</span><br>'+
+    '<span class="val">'+fmtBytes(cur.mem_used)+"</span></span>"+
+    '<span><span style="color:#fbbf24">●</span> <span class="lab">Swap Used</span><br>'+
+    '<span class="val">'+fmtBytes(cur.swap_used)+"</span></span></div>"+
+    '<canvas class="chart" id="mem-chart" width="640" height="184"></canvas>'+
+    '<div class="chart-axis"><span id="mem-axis-start"></span><span class="spacer"></span><span>Now</span></div>'+
+    '<div class="kv detail-rows">'+
+    '<div class="row"><span class="k">Used</span><span class="v">'+fmtBytes(cur.mem_used)+" of "+fmtBytes(cur.mem_total)+" ("+cur.mem_pct+"%)</span></div>"+
+    '<div class="row"><span class="k">Available</span><span class="v">'+fmtBytes(cur.mem_available||0)+"</span></div>"+
+    '<div class="row"><span class="k">Cached / buffers</span><span class="v">'+fmtBytes(cur.mem_cached||0)+" / "+fmtBytes(cur.mem_buffers||0)+"</span></div>"+
+    '<div class="row"><span class="k">Swap</span><span class="v">'+fmtBytes(cur.swap_used)+" of "+fmtBytes(cur.swap_total)+"</span></div>"+
+    "</div></div>";
+
+  const cpuBadge=cur.cpu_pct<70?'<span class="badge good">GOOD</span>':
+                 cur.cpu_pct<90?'<span class="badge warn">BUSY</span>':
+                 '<span class="badge bad">HOT</span>';
+  const ticksOn=Math.round(cur.cpu_pct/5);
+  let ticks="";
+  for(let i=0;i<20;i++)
+    ticks+='<i class="'+(i<ticksOn?("on"+(cur.cpu_pct>=85?" hot":"")):"")+'"></i>';
+  const cpuCard='<div class="card"><div class="card-head"><strong>CPU Health</strong>'+
+    '<span class="spacer"></span>'+cpuBadge+"</div>"+
+    '<div class="cpu-row"><span class="cpu-big">'+Math.round(cur.cpu_pct)+'%</span>'+
+    '<span class="ticks">'+ticks+"</span></div>"+
+    '<div class="kv">'+
+    '<div class="row"><span class="k">Load average</span><span class="v">'+cur.load.join(" · ")+"</span></div>"+
+    '<div class="row"><span class="k">Cores</span><span class="v">'+cur.cpu_count+" vCPU "+esc(cur.arch||"")+"</span></div>"+
+    ((cur.cpu_per_core&&cur.cpu_per_core.length)
+      ? '<div class="row"><span class="k">Per core</span><span class="v">'+
+        cur.cpu_per_core.map((v,i)=>"c"+i+" "+v+"%").join(" · ")+"</span></div>" : "")+
+    '<div class="row"><span class="k">Network</span><span class="v">↓ '+fmtBytes(cur.net_rx_bps)+"/s · ↑ "+
+      fmtBytes(cur.net_tx_bps)+"/s</span></div>"+
+    '<div class="row"><span class="k">Transferred</span><span class="v">↓ '+fmtBytes(cur.net_rx_total||0)+
+      " · ↑ "+fmtBytes(cur.net_tx_total||0)+"</span></div>"+
+    '<div class="row"><span class="k">Uptime</span><span class="v">'+fmtUptime(cur.uptime_seconds)+"</span></div>"+
+    "</div></div>";
+
+  const healthy=containers.filter(c=>c.health==="healthy").length;
+  const running=containers.filter(c=>c.state==="running").length;
+  const contRows=containers.slice(0,5).map(c=>{
+    const icon=serviceIcon(c.name,c.image);
+    const ram=c.stats?fmtBytes(c.stats.mem_used):"-";
+    const port=c.ports.length?c.ports[0].split("->").pop().replace("/tcp",""):"-";
+    return '<div class="crow"><span class="cicon" style="background:'+icon.bg+";color:"+icon.fg+'">'+
+      esc(icon.t)+'</span><span class="meta"><strong>'+esc(c.name)+'</strong>'+
+      '<span class="sub">'+ram+" · :"+esc(port)+"</span></span>"+
+      '<span class="state '+esc(stateLabel(c))+'">'+esc(stateLabel(c))+"</span></div>";
+  }).join("");
+  const containersCard='<div class="card"><div class="card-head"><strong>Containers</strong>'+
+    '<span class="spacer"></span><span class="badge '+(healthy===running&&running?"good":"warn")+'">'+
+    running+" RUNNING · "+healthy+' HEALTHY</span></div>'+
+    (cache.containers&&cache.containers.error
+      ? '<div class="error-box" style="margin-top:14px">'+esc(cache.containers.error)+"</div>"
+      : containers.length?'<div class="clist">'+contRows+"</div>"+
+        '<div style="margin-top:14px"><button data-goto="containers">View all containers</button></div>'
+      : '<div class="muted" style="margin-top:14px">No containers found.</div>')+"</div>";
+
+  const recs=[];
+  if(containers.length&&healthy===running&&running)
+    recs.push({cls:"good",glyph:"✓",bg:"#e4f6e9",fg:"#1d9d4e",title:"All containers healthy",
+      sub:containers.map(c=>c.name).join(", ")+" passing checks."});
+  const unhealthy=containers.filter(c=>c.health==="unhealthy"||c.state==="exited");
+  if(unhealthy.length)
+    recs.push({cls:"bad",glyph:"!",bg:"#fdecec",fg:"#dc2626",title:unhealthy.length+" container(s) need attention",
+      sub:unhealthy.map(c=>c.name+" ("+stateLabel(c)+")").join(", ")});
+  if(cur.mem_pct<20)
+    recs.push({cls:"warn",glyph:"!",bg:"#fdf0dc",fg:"#d97706",title:"Memory below idle line",
+      sub:cur.mem_pct+"% used. PAYG status covers reclamation risk; real workload keeps it honest."});
+  else
+    recs.push({cls:"good",glyph:"✓",bg:"#e4f6e9",fg:"#1d9d4e",title:"Memory above idle line",
+      sub:cur.mem_pct+"% used, over the 20% Always Free idle threshold."});
+  if(cur.disk_pct>=80)
+    recs.push({cls:"warn",glyph:"!",bg:"#fdf0dc",fg:"#d97706",title:"Disk filling up",
+      sub:cur.disk_pct+"% of boot volume used."});
+  if(projects.length)
+    recs.push({cls:"info",glyph:"↥",bg:"#e8f1fd",fg:"#2563eb",title:"Deploy ready",
+      sub:"Project "+projects[0].name+" can redeploy from ~/srv/"+projects[0].relative_path+"."});
+  const recCard='<div class="card"><div class="card-head"><strong>Recommendations</strong></div>'+
+    '<div class="recs">'+recs.map(r=>'<div class="rec"><span class="ric" style="background:'+r.bg+
+      ";color:"+r.fg+'">'+r.glyph+"</span><span><strong>"+esc(r.title)+'</strong>'+
+      '<span class="sub">'+esc(r.sub)+"</span></span></div>").join("")+"</div>"+
+    (projects.length?'<div style="margin-top:15px"><button class="primary" data-project-action="redeploy" data-key="'+
+      esc(projects[0].key)+'" data-name="'+esc(projects[0].name)+'">Redeploy '+esc(projects[0].name)+
+      "</button></div>":"")+"</div>";
+
+  el.innerHTML=pageHead("Dashboard Overview")+
+    '<div class="hero-title">Server Health Overview</div>'+
+    '<div class="hero-sub">Real-time container, resource, and deployment monitoring for '+
+      esc(cur.hostname)+".</div>"+
+    '<div class="grid grid-2-1">'+storageCard+memoryCard+"</div>"+
+    '<div class="grid grid-3" style="margin-top:14px">'+cpuCard+containersCard+recCard+"</div>";
+  drawMemChart();
+  markUpdated();
+  updateSidebar(cur);
+}
+function drawMemChart(){
+  const canvas=document.getElementById("mem-chart");
+  if(!canvas||!cache.host) return;
+  const hist=cache.host.history;
+  const ctx=canvas.getContext("2d");
+  const W=canvas.width,H=canvas.height,pad=8;
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle=document.documentElement.dataset.theme==="dark"?"#1c2634":"#edf0f4";ctx.lineWidth=1;
+  [0.25,0.55,0.85].forEach(f=>{ctx.beginPath();ctx.moveTo(0,H*f);ctx.lineTo(W,H*f);ctx.stroke();});
+  const total=cache.host.current.mem_total||1;
+  const swapTotal=cache.host.current.swap_total||1;
+  function line(values,max,color){
+    if(values.length<2) return;
+    ctx.beginPath();
+    values.forEach((v,i)=>{
+      const x=pad+(W-2*pad)*i/(values.length-1);
+      const y=H-pad-(H-2*pad)*Math.min(1,v/max);
+      i?ctx.lineTo(x,y):ctx.moveTo(x,y);
+    });
+    ctx.strokeStyle=color;ctx.lineWidth=3;ctx.lineJoin="round";ctx.stroke();
+  }
+  line(hist.map(h=>h.swap_used),swapTotal,"#fcd9a0");
+  line(hist.map(h=>h.mem_used),total,"#f59e0b");
+  const start=document.getElementById("mem-axis-start");
+  if(start&&hist.length)
+    start.textContent=new Date(hist[0].time*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+}
+function updateSidebar(cur){
+  if(!cur) return;
+  document.getElementById("side-host").textContent=cur.hostname;
+  document.getElementById("side-specs").innerHTML=
+    cur.cpu_count+" vCPU · "+fmtBytes(cur.mem_total)+" · "+esc(cur.arch||"")+"<br>"+esc(cur.os||"");
+  const below=cur.mem_pct<20;
+  document.getElementById("side-idle").innerHTML=
+    '<span class="dot'+(below?" amber":"")+'"></span> Idle watch: memory '+cur.mem_pct+"%";
+}
+
+/* ---------------- Containers ---------------- */
+function containerButtons(c){
+  const running=c.state==="running";
+  return '<span class="actions">'+
+    '<button data-logs="'+esc(c.id)+'" data-name="'+esc(c.name)+'">Logs</button>'+
+    (running
+      ? '<button data-container-action="restart" data-id="'+esc(c.id)+'" data-name="'+esc(c.name)+'">Restart</button>'+
+        '<button class="danger" data-container-action="stop" data-id="'+esc(c.id)+'" data-name="'+esc(c.name)+'">Stop</button>'
+      : '<button class="primary" data-container-action="start" data-id="'+esc(c.id)+'" data-name="'+esc(c.name)+'">Start</button>')+
+    "</span>";
+}
+function renderContainers(){
+  const el=document.getElementById("view-containers");
+  const data=cache.containers;
+  const all=data?data.containers:[];
+  const running=all.filter(c=>c.state==="running").length;
+  const healthy=all.filter(c=>c.health==="healthy").length;
+  const q=containerFilter.trim().toLowerCase();
+  const shown=q?all.filter(c=>(c.name+" "+c.image).toLowerCase().includes(q)):all;
+  let body="";
+  if(data&&data.error) body='<div class="error-box">'+esc(data.error)+"</div>";
+  if(!shown.length)
+    body+='<div class="empty">'+(all.length?"No containers match the filter.":"No containers found.")+"</div>";
+  else
+    body+='<div class="full-card">'+shown.map(c=>{
+      const icon=serviceIcon(c.name,c.image);
+      const cpu=c.stats?c.stats.cpu_pct.toFixed(2)+"%":"-";
+      const ram=c.stats?fmtBytes(c.stats.mem_used)+
+        (c.stats.mem_limit?" / "+fmtBytes(c.stats.mem_limit)+" ("+c.stats.mem_pct+"%)":""):"-";
+      const created=c.created?fmtWhen(c.created*1000):"-";
+      return '<div class="full-row"><span class="cicon" style="background:'+icon.bg+";color:"+icon.fg+'">'+
+        esc(icon.t)+'</span><span class="meta"><strong>'+esc(c.name)+"</strong>"+
+        '<span class="sub mono">'+esc(c.image)+"</span></span>"+
+        stateBadge(c)+
+        '<span class="stat-cols"><span>CPU <strong>'+cpu+"</strong></span>"+
+        "<span>RAM <strong>"+ram+"</strong></span>"+
+        "<span>Created <strong>"+esc(created)+"</strong></span></span>"+
+        '<span class="mono muted">'+esc(c.ports.join(", ")||"-")+"</span>"+
+        containerButtons(c)+"</div>";
+    }).join("")+"</div>";
+  el.innerHTML=pageHead("Containers")+
+    '<div class="hero-title">Containers</div>'+
+    '<div class="hero-sub">'+all.length+" total · "+running+" running · "+healthy+
+      " healthy. Actions run through the Docker API on this host.</div>"+
+    '<div class="toolbar"><input type="search" id="container-search" placeholder="Filter by name or image…" value="'+
+      esc(containerFilter)+'"><span class="spacer"></span>'+
+      '<button data-refresh>Refresh</button></div>'+body;
+  const search=document.getElementById("container-search");
+  search.addEventListener("input",()=>{
+    containerFilter=search.value;
+    const pos=search.selectionStart;
+    renderContainers();
+    const again=document.getElementById("container-search");
+    again.focus(); again.setSelectionRange(pos,pos);
+  });
+  markUpdated();
+}
+
+/* ---------------- Projects ---------------- */
+function renderProjects(){
+  const el=document.getElementById("view-projects");
+  const projects=cache.projects?cache.projects.projects:[];
+  const containers=cache.containers?cache.containers.containers:[];
+  let body="";
+  if(!projects.length)
+    body='<div class="empty">No Compose projects found under ~/srv. '+
+         'Create ~/srv/&lt;name&gt;/compose.yaml on the server and it appears here.</div>';
+  else
+    body='<div class="full-card">'+projects.map(p=>{
+      const services=containers.filter(c=>c.compose_project===p.name);
+      const badges=services.length
+        ? services.map(c=>'<span class="badge '+((stateLabel(c)==="healthy"||stateLabel(c)==="running")?"good":
+            (stateLabel(c)==="unhealthy"||stateLabel(c)==="exited")?"bad":"warn")+'">'+
+            esc(c.compose_service||c.name)+"</span>").join(" ")
+        : '<span class="muted small">No containers</span>';
+      const last=p.last_deployment
+        ? '<span class="small muted">Last: '+esc(p.last_deployment.action.replace("project.",""))+" "+
+          esc(p.last_deployment.result)+" · "+esc(fmtWhen(p.last_deployment.timestamp))+"</span>"
+        : '<span class="small muted">Never deployed from panel</span>';
+      const initials=p.name==="databases"?"db":serviceIcon(p.name,"").t.toLowerCase();
+      return '<div class="full-row"><span class="cicon" style="background:#e8f1fd;color:#2563eb">'+
+        esc(initials)+'</span><span class="meta"><strong>'+esc(p.name)+"</strong>"+
+        '<span class="sub mono">~/srv/'+esc(p.relative_path)+"/"+esc(p.compose_file)+"</span></span>"+
+        "<span>"+badges+"</span>"+last+
+        '<span class="actions">'+
+        '<button class="primary" data-project-action="redeploy" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'">Redeploy</button>'+
+        '<button data-project-action="up" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'">Up</button>'+
+        '<button class="danger" data-project-action="down" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'">Down</button>'+
+        "</span></div>";
+    }).join("")+"</div>";
+  el.innerHTML=pageHead("Projects")+
+    '<div class="hero-title">Compose Projects</div>'+
+    '<div class="hero-sub">Discovered under ~/srv. Compose files stay the source of truth; '+
+    'redeploy runs exactly <span class="mono">docker compose pull &amp;&amp; docker compose up -d</span>.</div>'+
+    '<div class="toolbar"><span class="muted small">'+projects.length+' project(s)</span>'+
+    '<span class="spacer"></span><button data-refresh>Refresh</button></div>'+body;
+  markUpdated();
+}
+
+/* ---------------- Deployments ---------------- */
+function actionLabel(action){
+  return action.replace("project.","Project ").replace("container.","Container ")
+               .replace(/^login$/,"Sign in");
+}
+function resultBadge(result){
+  const cls=result==="succeeded"?"good":result==="started"?"warn":
+            result==="failed"||result==="locked-out"?"bad":"neutral";
+  return '<span class="badge '+cls+'">'+esc(result.toUpperCase())+"</span>";
+}
+function renderDeployments(){
+  const el=document.getElementById("view-deployments");
+  const data=cache.deployments;
+  let body="";
+  if(data&&data.running_jobs&&data.running_jobs.length)
+    body+='<div class="running-banner">Running now: '+
+      data.running_jobs.map(j=>esc(j.action)+" on "+esc(j.project)).join(", ")+
+      ' — output streams in the job window when started from Projects.</div>';
+  const entries=data?data.entries:[];
+  if(!entries.length)
+    body+='<div class="empty">No deployment history yet. Redeploy a project and it is recorded here.</div>';
+  else
+    body+='<div class="full-card timeline">'+entries.map(e=>
+      '<div class="trow"><span class="when">'+esc(fmtWhen(e.timestamp))+"</span>"+
+      '<span class="what"><strong>'+esc(actionLabel(e.action))+"</strong> "+
+      '<span class="muted mono">'+esc(e.target)+"</span></span>"+
+      resultBadge(e.result)+"</div>").join("")+"</div>";
+  el.innerHTML=pageHead("Deployments")+
+    '<div class="hero-title">Deployments</div>'+
+    '<div class="hero-sub">History from the panel audit log, newest first. '+
+    'Manual CLI deploys are not recorded here.</div>'+
+    '<div class="toolbar"><span class="muted small">'+entries.length+' entr'+
+    (entries.length===1?"y":"ies")+'</span><span class="spacer"></span>'+
+    '<button data-refresh>Refresh</button></div>'+body;
+  markUpdated();
+}
+
+/* ---------------- Logs ---------------- */
+function renderLogs(){
+  const el=document.getElementById("view-logs");
+  const containers=cache.containers?cache.containers.containers:[];
+  if(!logSelection.id&&containers.length){
+    const first=containers.find(c=>c.state==="running")||containers[0];
+    logSelection.id=first.id; logSelection.name=first.name;
+  }
+  const options=containers.map(c=>'<option value="'+esc(c.id)+'" data-name="'+esc(c.name)+'"'+
+    (c.id===logSelection.id?" selected":"")+">"+esc(c.name)+" ("+esc(stateLabel(c))+")</option>").join("");
+  el.innerHTML=pageHead("Logs")+
+    '<div class="hero-title">Container Logs</div>'+
+    '<div class="hero-sub">Tail of stdout and stderr from the Docker API.</div>'+
+    (cache.containers&&cache.containers.error
+      ? '<div class="error-box">'+esc(cache.containers.error)+"</div>" : "")+
+    '<div class="toolbar">'+
+    '<select id="log-container" '+(containers.length?"":"disabled")+">"+options+"</select>"+
+    '<select id="log-tail">'+[100,200,500,1000].map(n=>'<option value="'+n+'"'+
+      (n===logSelection.tail?" selected":"")+">Last "+n+" lines</option>").join("")+"</select>"+
+    '<button data-log-refresh>Refresh</button>'+
+    '<label class="toggle"><input type="checkbox" id="log-auto"'+
+      (logSelection.auto?" checked":"")+"> Auto-refresh 5s</label>"+
+    '<span class="spacer"></span>'+
+    '<button data-log-copy>Copy</button><button data-log-download>Download</button></div>'+
+    (containers.length
+      ? '<pre class="log-term" id="log-term">'+esc(logSelection.error||logSelection.text||"Loading…")+"</pre>"
+      : '<div class="empty">No containers available.</div>');
+  const term=document.getElementById("log-term");
+  if(term) term.scrollTop=term.scrollHeight;
+  const sel=document.getElementById("log-container");
+  if(sel) sel.addEventListener("change",()=>{
+    logSelection.id=sel.value;
+    logSelection.name=sel.selectedOptions[0].dataset.name||"";
+    fetchLogs();
+  });
+  const tail=document.getElementById("log-tail");
+  if(tail) tail.addEventListener("change",()=>{
+    logSelection.tail=Number(tail.value); fetchLogs();
+  });
+  const auto=document.getElementById("log-auto");
+  if(auto) auto.addEventListener("change",()=>{ logSelection.auto=auto.checked; });
+  markUpdated();
+}
+async function fetchLogs(){
+  if(!logSelection.id) return;
+  try{
+    const r=await fetch("/api/containers/"+encodeURIComponent(logSelection.id)+
+                        "/logs?tail="+logSelection.tail);
+    if(r.status===401){location.href="/";return;}
+    if(!r.ok){
+      const data=await r.json().catch(()=>({}));
+      throw new Error(data.error||("HTTP "+r.status));
+    }
+    logSelection.text=await r.text();
+    logSelection.error="";
+  }catch(error){
+    logSelection.error="Failed to load logs: "+error.message;
+  }
+  if(route==="logs") renderLogs();
+}
+
+/* ---------------- Settings ---------------- */
+function renderSettings(){
+  const el=document.getElementById("view-settings");
+  const s=cache.settings, cur=cache.host?cache.host.current:null;
+  if(!s){ el.innerHTML=pageHead("Settings")+'<div class="empty" style="margin-top:18px">Loading…</div>'; return; }
+  const row=(k,v)=>'<div class="row"><span class="k">'+esc(k)+'</span><span class="v">'+v+"</span></div>";
+  el.innerHTML=pageHead("Settings")+
+    '<div class="hero-title">Settings</div>'+
+    '<div class="hero-sub">Panel and server information. Values are read-only here; '+
+    'change them in <span class="mono">/etc/oracle-panel.env</span> on the server.</div>'+
+    '<div class="settings-grid">'+
+    '<div class="card"><div class="card-head"><strong>Panel</strong></div><div class="kv" style="border-top:0">'+
+      row("Version",esc(s.version))+
+      row("Address",'<span class="mono">'+esc(location.host)+"</span>")+
+      row("Bind",'<span class="mono">'+esc(s.bind)+":"+s.port+"</span>")+
+      row("Projects root",'<span class="mono">'+esc(s.projects_root)+"</span>")+
+      row("Audit log",'<span class="mono">'+esc(s.audit_log)+"</span>")+
+      row("Docker socket",'<span class="mono">'+esc(s.docker_socket)+"</span>")+
+      row("Session length",s.session_ttl_hours+" hours")+
+    "</div></div>"+
+    '<div class="card"><div class="card-head"><strong>Server</strong></div><div class="kv" style="border-top:0">'+
+      row("Hostname",esc(s.hostname))+
+      row("Operating system",esc(s.os))+
+      row("Architecture",esc(s.arch))+
+      row("CPU",s.cpu_count+" vCPU")+
+      row("Memory",fmtBytes(s.mem_total))+
+      row("Uptime",fmtUptime(cur?cur.uptime_seconds:s.uptime_seconds))+
+      row("Tailscale address",'<span class="mono">'+esc(location.hostname)+"</span>")+
+    "</div></div></div>"+
+    '<div class="card" style="margin-top:14px"><div class="card-head"><strong>Appearance</strong></div>'+
+    '<p class="muted small" style="margin:12px 0 16px">Theme is stored in this browser and '+
+    'follows your system preference on first visit.</p>'+
+    '<span class="actions"><button data-theme-set="light">Light</button>'+
+    '<button data-theme-set="dark">Dark</button></span></div>'+
+    '<div class="card" style="margin-top:14px"><div class="card-head"><strong>Session</strong></div>'+
+    '<p class="muted small" style="margin:12px 0 16px">Signed in as admin. '+
+    'The panel is reachable only from your Tailscale network and every action is audit-logged.</p>'+
+    '<form method="post" action="/logout" style="margin:0">'+
+    '<input type="hidden" name="csrf" value="'+CSRF+'">'+
+    '<button type="submit" class="danger">Sign out</button></form></div>';
+  markUpdated();
+}
+
+/* ---------------- Actions, modal, router ---------------- */
+async function containerAction(id,action,name){
+  if((action==="stop"||action==="restart")&&
+     !confirm(action[0].toUpperCase()+action.slice(1)+" container "+name+"?")) return;
+  try{
+    await post("/api/containers/"+encodeURIComponent(id)+"/"+action);
+    toast(name+": "+action+" done");
+    await refreshActive();
+  }catch(error){ toast(error.message,true); }
+}
+async function projectAction(key,action,name){
+  if(action==="down"&&!confirm("Stop project "+name+" (docker compose down)?")) return;
+  try{
+    const data=await post("/api/projects/"+encodeURIComponent(key)+"/"+action);
+    openModal(name+" — "+action,"Job started…");
+    pollJob(data.job_id);
+  }catch(error){ toast(error.message,true); }
+}
+async function pollJob(jobId){
+  try{
+    const job=await api("/api/jobs/"+encodeURIComponent(jobId));
+    const body=document.getElementById("modal-body");
+    body.textContent=job.output.join("\\n")||"Running…";
+    body.scrollTop=body.scrollHeight;
+    if(job.status==="running"){
+      setTimeout(()=>pollJob(jobId),1500);
+    }else{
+      toast("Job "+job.status,job.status!=="succeeded");
+      refreshActive();
+    }
+  }catch(error){ toast(error.message,true); }
+}
+async function showLogsModal(id,name){
+  openModal(name+" — logs (last 200 lines)","Loading…");
+  try{
+    const r=await fetch("/api/containers/"+encodeURIComponent(id)+"/logs?tail=200");
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    const body=document.getElementById("modal-body");
+    body.textContent=(await r.text())||"(no log output)";
+    body.scrollTop=body.scrollHeight;
+  }catch(error){
+    document.getElementById("modal-body").textContent=
+      "Failed to load logs: "+error.message;
+  }
+}
+function openModal(title,body){
+  document.getElementById("modal-title").textContent=title;
+  document.getElementById("modal-body").textContent=body;
+  document.getElementById("modal-backdrop").classList.add("open");
+}
+function closeModal(){
+  document.getElementById("modal-backdrop").classList.remove("open");
+}
+document.getElementById("modal-close").addEventListener("click",closeModal);
+document.getElementById("modal-backdrop").addEventListener("click",event=>{
+  if(event.target.id==="modal-backdrop") closeModal();
+});
+document.addEventListener("keydown",event=>{
+  if(event.key==="Escape") closeModal();
+});
+document.addEventListener("click",event=>{
+  const themeBtn=event.target.closest("[data-theme-set]");
+  if(themeBtn){
+    document.documentElement.dataset.theme=themeBtn.dataset.themeSet;
+    try{localStorage.setItem("panel-theme",themeBtn.dataset.themeSet);}catch(e){}
+    applyThemeButtons();
+    if(route==="dashboard") drawMemChart();
+    return;
+  }
+  const goto=event.target.closest("[data-goto]");
+  if(goto){ location.hash="#/"+goto.dataset.goto; return; }
+  const ca=event.target.closest("[data-container-action]");
+  if(ca){ containerAction(ca.dataset.id,ca.dataset.containerAction,ca.dataset.name); return; }
+  const pa=event.target.closest("[data-project-action]");
+  if(pa){ projectAction(pa.dataset.key,pa.dataset.projectAction,pa.dataset.name); return; }
+  const lg=event.target.closest("[data-logs]");
+  if(lg){ showLogsModal(lg.dataset.logs,lg.dataset.name); return; }
+  if(event.target.closest("[data-refresh]")){ refreshActive(); return; }
+  if(event.target.closest("[data-log-refresh]")){ fetchLogs(); return; }
+  if(event.target.closest("[data-log-copy]")){
+    const text=logSelection.text||"";
+    if(navigator.clipboard&&navigator.clipboard.writeText)
+      navigator.clipboard.writeText(text).then(
+        ()=>toast("Logs copied"),()=>toast("Copy failed",true));
+    else toast("Clipboard unavailable in this browser",true);
+    return;
+  }
+  if(event.target.closest("[data-log-download]")){
+    const blob=new Blob([logSelection.text||""],{type:"text/plain"});
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(blob);
+    a.download=(logSelection.name||"container")+"-logs.txt";
+    a.click(); URL.revokeObjectURL(a.href);
+  }
+});
+
+const RENDERERS={dashboard:renderDashboard,containers:renderContainers,
+                 projects:renderProjects,deployments:renderDeployments,
+                 logs:renderLogs,settings:renderSettings};
+const ENDPOINTS={host:"/api/host",containers:"/api/containers",projects:"/api/projects",
+                 storage:"/api/storage",deployments:"/api/deployments",settings:"/api/settings"};
+const ROUTE_DATA={dashboard:["host","containers","projects","storage"],
+                  containers:["containers","host"],projects:["projects","containers","host"],
+                  deployments:["deployments","host"],logs:["containers","host"],
+                  settings:["settings","host"]};
+let inflight={};
+function fetchKey(key){
+  if(inflight[key]) return inflight[key];
+  inflight[key]=api(ENDPOINTS[key]).then(data=>{cache[key]=data;return data;})
+    .finally(()=>{delete inflight[key];});
+  return inflight[key];
+}
+function renderRoute(){
+  // Instant render from memory; never wait for the network to switch views.
+  if(cache.host) updateSidebar(cache.host.current);
+  const searchFocused=document.activeElement&&document.activeElement.id==="container-search";
+  if(!(route==="containers"&&searchFocused)) RENDERERS[route]();
+  applyThemeButtons();
+}
+async function loadForRoute(){
+  const keys=ROUTE_DATA[route]||[];
+  await Promise.all(keys.map(k=>fetchKey(k).catch(()=>null)));
+  renderRoute();
+  if(route==="logs"&&logSelection.id&&!logSelection.text) fetchLogs();
+}
+async function refreshActive(){
+  try{ await loadForRoute(); }
+  catch(error){ toast(error.message,true); }
+}
+function prefetchAll(){
+  // Warm every view's data in the background after first paint.
+  Object.keys(ENDPOINTS).forEach((key,i)=>
+    setTimeout(()=>fetchKey(key).catch(()=>null),300+i*250));
+}
+function applyRoute(){
+  const name=(location.hash.replace(/^#\\//,"")||"dashboard").split("?")[0];
+  route=ROUTES.includes(name)?name:"dashboard";
+  document.title="Oracle Panel — "+TITLES[route];
+  document.querySelectorAll("#main-nav a").forEach(a=>
+    a.classList.toggle("active",a.dataset.route===route));
+  ROUTES.forEach(r=>
+    document.getElementById("view-"+r).classList.toggle("active",r===route));
+  renderRoute();      // instant, from memory
+  refreshActive();    // then update in the background
+}
+window.addEventListener("hashchange",applyRoute);
+if(!location.hash) history.replaceState(null,"","#/dashboard");
+applyRoute();
+prefetchAll();
+refreshTimer=setInterval(()=>{
+  if(route==="logs"){
+    if(logSelection.auto) fetchLogs();
+    return;
+  }
+  refreshActive();
+},4000);
+
+</script>
+</body></html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# HTTP handler
+# ---------------------------------------------------------------------------
+
+class PanelHandler(BaseHTTPRequestHandler):
+    server_version = f"OraclePanel/{VERSION}"
+    protocol_version = "HTTP/1.1"
+
+    # -- helpers ---------------------------------------------------------
+    def _send(self, status, body, content_type="application/json", headers=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _redirect(self, location, headers=None):
+        self._send(303, b"", "text/plain", {"Location": location, **(headers or {})})
+
+    def _session(self):
+        cookie_header = self.headers.get("Cookie", "")
+        for part in cookie_header.split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == SESSION_COOKIE:
+                return value
+        return ""
+
+    def _authenticated(self):
+        return valid_session(self._session())
+
+    def _require_auth(self):
+        if self._authenticated():
+            return True
+        self._send(401, {"error": "Not signed in"})
+        return False
+
+    def _require_csrf(self, form=None):
+        token = self.headers.get("X-CSRF-Token", "")
+        if not token and form:
+            token = (form.get("csrf") or [""])[0]
+        expected = csrf_token(self._session())
+        if token and hmac.compare_digest(token, expected):
+            return True
+        self._send(403, {"error": "Invalid CSRF token"})
+        return False
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 64 * 1024:
+            return b""
+        return self.rfile.read(length) if length else b""
+
+    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
+        log(f"{self.client_address[0]} {format % args}")
+
+    # -- routes ----------------------------------------------------------
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/healthz":
+            return self._send(200, {"status": "ok", "version": VERSION})
+        if path == "/":
+            if self._authenticated():
+                html = DASHBOARD_HTML.replace("__CSRF__", csrf_token(self._session()))
+                return self._send(200, html, "text/html; charset=utf-8")
+            html = LOGIN_HTML.replace("__ERROR__", "")
+            return self._send(200, html, "text/html; charset=utf-8")
+        if path == "/api/host":
+            if not self._require_auth():
+                return
+            return self._send(200, SAMPLER.current())
+        if path == "/api/containers":
+            if not self._require_auth():
+                return
+            return self._send(200, CONTAINERS_CACHE.get())
+        if path == "/api/projects":
+            if not self._require_auth():
+                return
+            return self._send(200, PROJECTS_CACHE.get())
+        if path == "/api/deployments":
+            if not self._require_auth():
+                return
+            return self._send(200, DEPLOYMENTS_CACHE.get())
+        if path == "/api/storage":
+            if not self._require_auth():
+                return
+            return self._send(200, STORAGE_CACHE.get())
+        if path == "/api/settings":
+            if not self._require_auth():
+                return
+            host = SAMPLER.current()["current"]
+            return self._send(
+                200,
+                {
+                    "version": VERSION,
+                    "bind": BIND,
+                    "port": PORT,
+                    "projects_root": str(SRV_DIR),
+                    "audit_log": str(AUDIT_LOG),
+                    "docker_socket": DOCKER_SOCK,
+                    "session_ttl_hours": SESSION_TTL_SECONDS // 3600,
+                    "hostname": host["hostname"],
+                    "os": host["os"],
+                    "arch": host["arch"],
+                    "cpu_count": host["cpu_count"],
+                    "mem_total": host["mem_total"],
+                    "uptime_seconds": host["uptime_seconds"],
+                },
+            )
+        match = re.match(r"^/api/containers/([^/]+)/logs$", path)
+        if match:
+            if not self._require_auth():
+                return
+            container_id = unquote(match.group(1))
+            if not CONTAINER_ID_RE.match(container_id):
+                return self._send(400, {"error": "Invalid container id"})
+            query = parse_qs(urlparse(self.path).query)
+            raw_tail = (query.get("tail") or ["200"])[0]
+            try:
+                tail = int(raw_tail)
+            except ValueError:
+                return self._send(400, {"error": "tail must be an integer"})
+            if tail < 10 or tail > 1000:
+                return self._send(400, {"error": "tail must be between 10 and 1000"})
+            try:
+                return self._send(
+                    200,
+                    container_logs(container_id, tail=tail),
+                    "text/plain; charset=utf-8",
+                )
+            except DockerUnavailable as exc:
+                return self._send(502, {"error": str(exc)})
+        match = re.match(r"^/api/jobs/([A-Za-z0-9]+)$", path)
+        if match:
+            if not self._require_auth():
+                return
+            job = JOBS.get(match.group(1))
+            if job is None:
+                return self._send(404, {"error": "Job not found"})
+            return self._send(200, job)
+        return self._send(404, {"error": "Not found"})
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/login":
+            return self._handle_login()
+        if path == "/logout":
+            form = parse_qs(self._read_body().decode("utf-8", "replace"))
+            if self._authenticated() and not self._require_csrf(form):
+                return
+            return self._redirect(
+                "/",
+                {"Set-Cookie": f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"},
+            )
+        match = re.match(r"^/api/containers/([^/]+)/(start|stop|restart)$", path)
+        if match:
+            if not self._require_auth() or not self._require_csrf():
+                return
+            self._read_body()
+            container_id = unquote(match.group(1))
+            action = match.group(2)
+            if not CONTAINER_ID_RE.match(container_id):
+                return self._send(400, {"error": "Invalid container id"})
+            try:
+                ok, message = container_action(container_id, action)
+            except DockerUnavailable as exc:
+                audit(f"container.{action}", container_id, "docker-unavailable")
+                return self._send(502, {"error": str(exc)})
+            audit(f"container.{action}", container_id, "succeeded" if ok else "failed")
+            refresh_caches_soon()
+            if ok:
+                return self._send(200, {"status": "ok", "message": message})
+            return self._send(502, {"error": message})
+        match = re.match(r"^/api/projects/([^/]+)/(redeploy|up|down)$", path)
+        if match:
+            if not self._require_auth() or not self._require_csrf():
+                return
+            self._read_body()
+            project = find_project(unquote(match.group(1)))
+            action = match.group(2)
+            if project is None:
+                return self._send(404, {"error": "Project not found"})
+            job, error = JOBS.start(project, action)
+            if error:
+                return self._send(409, {"error": error})
+            return self._send(202, {"job_id": job["id"], "status": "running"})
+        return self._send(404, {"error": "Not found"})
+
+    def _handle_login(self):
+        ip = self.client_address[0]
+        form = parse_qs(self._read_body().decode("utf-8", "replace"))
+        password = (form.get("password") or [""])[0]
+        if login_locked(ip):
+            audit("login", ip, "locked-out")
+            html = LOGIN_HTML.replace(
+                "__ERROR__",
+                '<div class="error">Too many failed attempts. Try again in a few minutes.</div>',
+            )
+            return self._send(429, html, "text/html; charset=utf-8")
+        if PASSWORD_HASH and verify_password(password, PASSWORD_HASH):
+            clear_login_failures(ip)
+            audit("login", ip, "succeeded")
+            cookie = (
+                f"{SESSION_COOKIE}={make_session()}; Path=/; "
+                f"Max-Age={SESSION_TTL_SECONDS}; HttpOnly; SameSite=Strict"
+            )
+            return self._redirect("/", {"Set-Cookie": cookie})
+        record_login_failure(ip)
+        audit("login", ip, "failed")
+        html = LOGIN_HTML.replace(
+            "__ERROR__", '<div class="error">Incorrect password.</div>'
+        )
+        return self._send(401, html, "text/html; charset=utf-8")
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(
+            "Usage:\n"
+            "  panel.py                  Run the panel server.\n"
+            "  panel.py hash-password    Read a password from stdin, print its hash.\n"
+            "  panel.py --help           Show this help."
+        )
+        return 0
+    if argv and argv[0] == "hash-password":
+        password = sys.stdin.read().rstrip("\n")
+        if not password:
+            print("ERROR: empty password on stdin", file=sys.stderr)
+            return 1
+        print(hash_password(password))
+        return 0
+    if argv:
+        print(f"ERROR: unknown argument: {argv[0]} (try --help)", file=sys.stderr)
+        return 2
+    if not PASSWORD_HASH or not SESSION_SECRET:
+        print(
+            "ERROR: PANEL_PASSWORD_HASH and PANEL_SESSION_SECRET must be set "
+            "(see /etc/oracle-panel.env).",
+            file=sys.stderr,
+        )
+        return 1
+
+    threading.Thread(target=SAMPLER.run_forever, daemon=True).start()
+    for cache in ALL_CACHES:
+        threading.Thread(target=cache.run_forever, daemon=True).start()
+    server = ThreadingHTTPServer((BIND, PORT), PanelHandler)
+    log(f"Oracle Panel {VERSION} listening on http://{BIND}:{PORT}")
+    log(f"Projects root: {SRV_DIR}; Docker socket: {DOCKER_SOCK}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("Shutting down.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,0 +1,115 @@
+# Oracle Panel
+
+A small, dependency-free web panel for a single Docker host: server
+monitoring plus a Compose deploy layer that never gets in the way of manual
+CLI deploys. One Python 3 file, standard library only, no build step.
+
+Anyone running Docker Compose projects on a VPS can use it. It was built
+for a free-tier ARM VM, so it stays light: background samplers keep an
+in-memory cache and the UI switches views instantly from memory.
+
+## Features
+
+- **Dashboard** — storage breakdown (system, Docker images, volumes,
+  container layers, build cache, free), memory & swap chart with
+  used/available/cached/buffers, CPU with per-core usage and load average,
+  network throughput and totals, container summary, and recommendations
+  computed from real state.
+- **Containers** — every container with state/health, CPU, RAM used vs
+  limit, ports, created time; search filter; start/stop/restart; logs.
+- **Projects** — Compose projects auto-discovered under `~/srv`
+  (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`,
+  up to 3 levels deep). Redeploy runs exactly
+  `docker compose pull && docker compose up -d` in the project directory —
+  identical to doing it over SSH. Compose files stay the source of truth.
+- **Deployments** — history from the panel audit log, newest first.
+- **Logs** — pick a container, tail 100–1000 lines, auto-refresh, copy,
+  download.
+- **Settings** — panel and server info, read-only.
+- **Light and dark mode** — toggle in the sidebar, stored per browser,
+  follows your system preference on first visit.
+- **Fast view switching** — host metrics sample every 2s, containers every
+  5s, projects every 15s, storage every 60s, all in background threads.
+  API responses serve the cache instantly with `updated_at`/`stale`
+  metadata; the frontend renders from memory and refreshes behind you.
+
+## Security — read this first
+
+> **This panel controls Docker, which is root-equivalent on the host.**
+> Anyone who can sign in can start/stop containers and redeploy projects.
+
+- Bind it to **127.0.0.1 or a private VPN/Tailscale address only**. The
+  installer refuses `0.0.0.0` and offers your Tailscale IP when detected.
+  Never expose it to the public internet.
+- Use a **strong admin password** (12+ characters enforced; stored only as
+  a PBKDF2 hash in `/etc/oracle-panel.env`, mode 600).
+- Sessions are HMAC-signed, HttpOnly, SameSite=Strict cookies; all actions
+  require a CSRF token; login attempts are rate-limited; every action is
+  written to the audit log (`~/srv/panel-data/audit.log`).
+- The panel never displays `.env` file contents.
+
+## Install
+
+Requirements: Linux with systemd, Python 3, Docker, and a user in the
+`docker` group. Compose projects are expected under `~/srv/<name>/`.
+
+```bash
+git clone https://github.com/Eka-Raharjo-Labs/oracle-panel.git ~/srv/panel
+sudo bash ~/srv/panel/install-panel-oracle-batam-1.sh
+```
+
+The installer prompts for an admin password, detects your Tailscale IP and
+offers to bind to it (otherwise localhost), writes the systemd unit, starts
+the service, and verifies the health endpoint. Then open
+`http://<bind-address>:8080` from your private network.
+
+Non-default user or bind address:
+
+```bash
+sudo PANEL_USER=alice PANEL_BIND=100.x.y.z bash ~/srv/panel/install-panel-oracle-batam-1.sh
+```
+
+## Update
+
+```bash
+cd ~/srv/panel && ./update.sh
+```
+
+That pulls fast-forward only, syntax-checks, restarts the service, and
+verifies health. Plain `git pull` plus `sudo systemctl restart
+oracle-panel` works too. Audit data lives outside the checkout
+(`~/srv/panel-data/`), so updates never conflict with runtime files.
+Upgrading from v1: the installer migrates the old in-checkout audit log and
+rewrites the audit path in `/etc/oracle-panel.env` automatically.
+
+## Configuration
+
+Environment variables, normally in `/etc/oracle-panel.env`:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PANEL_BIND` | `127.0.0.1` | Bind address. Set to your Tailscale/VPN IP. |
+| `PANEL_PORT` | `8080` | Bind port. |
+| `PANEL_PASSWORD_HASH` | — | PBKDF2 hash (required). |
+| `PANEL_SESSION_SECRET` | — | Session signing secret (required). |
+| `PANEL_SRV_DIR` | `~/srv` | Compose projects root. |
+| `PANEL_AUDIT_LOG` | `~/srv/panel-data/audit.log` | Audit log path. |
+| `PANEL_DOCKER_SOCK` | `/var/run/docker.sock` | Docker socket. |
+
+Change the admin password with
+`sudo bash ~/srv/panel/install-panel-oracle-batam-1.sh --reset-password`.
+
+## How it works
+
+- `panel.py` — the whole app: threaded stdlib HTTP server, Docker Engine
+  API over the unix socket, background cache samplers, embedded frontend
+  (hash-routed views, light/dark themes, no external assets).
+- `install-panel-oracle-batam-1.sh` — first-time systemd install.
+- `update.sh` — git pull + restart + health check.
+
+Manual deploys are unaffected: if the panel is down, your containers and
+`docker compose` workflow keep working exactly as before.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
