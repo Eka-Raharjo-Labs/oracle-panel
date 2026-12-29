@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.1.1 (2026-12-29)
+# Version: 2.1.2 (2026-12-29)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -38,6 +38,7 @@
 #   panel.py --help           Show this help.
 
 import base64
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -58,7 +59,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -396,15 +397,32 @@ class HostSampler:
 SAMPLER = HostSampler()
 
 
+def _downsample(points, max_points=300):
+    """Bucket-average to at most max_points, always keeping the peak."""
+    if len(points) <= max_points:
+        return points
+    bucket = len(points) / max_points
+    out = []
+    for i in range(max_points):
+        chunk = points[int(i * bucket):int((i + 1) * bucket)] or [points[-1]]
+        out.append((chunk[len(chunk) // 2][0],
+                    round(sum(v for _, v in chunk) / len(chunk), 2)))
+    peak_point = max(points, key=lambda pt: pt[1])
+    if peak_point not in out:
+        out.append(peak_point)
+        out.sort(key=lambda pt: pt[0])
+    return out
+
+
 def _series_stats(points):
-    """points: [(epoch, value)] -> points + min/avg/peak/peak_time."""
+    """points: [(epoch, value)] -> downsampled points + min/avg/peak."""
     if not points:
         return {"points": [], "min": None, "avg": None, "peak": None, "peak_time": None}
     values = [v for _, v in points]
     peak = max(values)
     peak_time = next(t for t, v in points if v == peak)
     return {
-        "points": [[t, v] for t, v in points],
+        "points": [[t, v] for t, v in _downsample(points)],
         "min": round(min(values), 2),
         "avg": round(sum(values) / len(values), 2),
         "peak": round(peak, 2),
@@ -998,6 +1016,7 @@ LOGIN_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Oracle Panel - Sign in</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
 <script>
 (function(){try{var t=localStorage.getItem("panel-theme");
 if(t!=="dark"&&t!=="light")t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";
@@ -1047,6 +1066,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Oracle Panel</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
 <script>
 (function(){try{var t=localStorage.getItem("panel-theme");
 if(t!=="dark"&&t!=="light")t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";
@@ -2184,13 +2204,36 @@ window.addEventListener("hashchange",applyRoute);
 if(!location.hash) history.replaceState(null,"","#/dashboard");
 applyRoute();
 prefetchAll();
-refreshTimer=setInterval(()=>{
-  if(route==="logs"){
-    if(logSelection.auto) fetchLogs();
-    return;
-  }
-  refreshActive();
-},4000);
+// Refresh scheduler: one cycle at a time, per-key due times, paused
+// while the tab is hidden. Never leaves perpetual in-flight requests,
+// so the browser tab spinner can settle.
+const REFRESH_MS={host:5000,containers:10000,projects:15000,storage:30000,
+                  history:15000,deployments:10000,settings:60000};
+let refreshBusy=false;
+let lastFetchAt={};
+async function refreshCycle(){
+  if(refreshBusy||document.hidden) return;
+  refreshBusy=true;
+  try{
+    if(route==="logs"){
+      if(logSelection.auto) await fetchLogs();
+      return;
+    }
+    const now=Date.now();
+    const due=(ROUTE_DATA[route]||[]).filter(k=>
+      !cache[k]||now-(lastFetchAt[k]||0)>=(REFRESH_MS[k]||10000));
+    due.forEach(k=>{lastFetchAt[k]=now;});
+    await Promise.allSettled(due.map(k=>fetchKey(k)));
+    if(due.length) renderRoute();
+  }finally{ refreshBusy=false; }
+}
+function scheduleRefresh(){
+  refreshTimer=setTimeout(async()=>{
+    await refreshCycle();
+    scheduleRefresh();
+  },1000);
+}
+scheduleRefresh();
 
 </script>
 </body></html>
@@ -2205,6 +2248,10 @@ class PanelHandler(BaseHTTPRequestHandler):
     server_version = f"OraclePanel/{VERSION}"
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
     # -- helpers ---------------------------------------------------------
     def _send(self, status, body, content_type="application/json", headers=None):
         if isinstance(body, (dict, list)):
@@ -2213,7 +2260,12 @@ class PanelHandler(BaseHTTPRequestHandler):
             body = body.encode()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        if len(body) > 1024 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gzip.compress(body, compresslevel=6)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "keep-alive")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -2265,6 +2317,19 @@ class PanelHandler(BaseHTTPRequestHandler):
     # -- routes ----------------------------------------------------------
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/favicon.ico":
+            svg = (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+                '<rect width="64" height="64" rx="14" fill="#17233b"/>'
+                '<text x="32" y="44" font-family="sans-serif" font-size="36" '
+                'font-weight="700" fill="#ffffff" text-anchor="middle">O</text>'
+                '<rect x="42" y="42" width="14" height="14" rx="4" fill="#5bc8d8"/>'
+                "</svg>"
+            )
+            return self._send(
+                200, svg, "image/svg+xml",
+                {"Cache-Control": "public, max-age=86400"},
+            )
         if path == "/healthz":
             return self._send(200, {"status": "ok", "version": VERSION})
         if path == "/":
@@ -2461,7 +2526,11 @@ def main(argv):
     threading.Thread(target=SAMPLER.run_forever, daemon=True).start()
     for cache in ALL_CACHES:
         threading.Thread(target=cache.run_forever, daemon=True).start()
-    server = ThreadingHTTPServer((BIND, PORT), PanelHandler)
+    class _Server(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    server = _Server((BIND, PORT), PanelHandler)
     log(f"Oracle Panel {VERSION} listening on http://{BIND}:{PORT}")
     log(f"Projects root: {SRV_DIR}; Docker socket: {DOCKER_SOCK}")
     try:

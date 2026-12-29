@@ -120,6 +120,11 @@ Manual deploys are unaffected: if the panel is down, your containers and
 
 ## Changelog
 
+- **2.1.2** — Fix browser tab spinner spinning forever: refresh cycles no
+  longer overlap, each data source refreshes on its own interval (host 5s,
+  containers 10s, history 15s, storage 30s), refresh pauses while the tab
+  is hidden, history payloads are downsampled to at most ~300 points per
+  series, responses are gzip-compressed, and a real favicon is served.
 - **2.1.1** — Fix dashboard stuck on skeleton: each data source now renders
   independently as it arrives, fetches time out after 4s with automatic
   retry, and a failed host fetch shows an error state instead of an
