@@ -120,6 +120,11 @@ Manual deploys are unaffected: if the panel is down, your containers and
 
 ## Changelog
 
+- **2.2.1**: Professional connection status in the page header: status
+  dot with a subtle pulse while data is fresh, Connected / Reconnecting /
+  Data delayed states, and a 24-hour Last updated clock with tabular
+  numbers. Replaces the old live indicator text.
+
 - **2.2.0**: Layout polish. Dashboard drops the Recommendations card for a
   balanced Projects summary card, sidebar gets macOS-style SVG icons and a
   redesigned server card at the bottom (status, specs, address, uptime,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.2.0 (2026-12-30)
+# Version: 2.2.1 (2026-12-30)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -59,7 +59,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -1152,7 +1152,16 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .page-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
   .page-head h2{font-size:15px;margin:0}
   .page-head .spacer{flex:1}
-  .live{color:var(--muted);font-size:12.5px}
+  .conn-status{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;
+        color:var(--muted);white-space:nowrap}
+  .conn-status .dot{flex:0 0 8px}
+  .conn-status.fresh .dot{animation:conn-pulse 2.4s ease-in-out infinite}
+  @keyframes conn-pulse{0%,100%{box-shadow:0 0 0 0 rgba(34,197,94,.35)}
+        50%{box-shadow:0 0 0 4px rgba(34,197,94,0)}}
+  @media (prefers-reduced-motion:reduce){.conn-status.fresh .dot{animation:none}}
+  .conn-state{color:var(--text);font-weight:600}
+  .conn-sep{width:1px;height:14px;background:var(--border);flex:0 0 1px}
+  .conn-time{font-variant-numeric:tabular-nums;color:var(--muted2);font-weight:600}
   .hero-title{font-size:24px;font-weight:700;letter-spacing:-.01em;margin:22px 0 4px}
   .hero-sub{color:var(--muted);font-size:13.5px;margin-bottom:18px}
   .grid{display:grid;gap:14px}
@@ -1468,13 +1477,33 @@ function stateBadge(c){
             (s==="unhealthy"||s==="exited"||s==="dead")?"bad":"warn";
   return '<span class="badge '+cls+'">'+esc(s.toUpperCase())+"</span>";
 }
+let lastDataAt=0;  // epoch ms of the last successful API fetch
+function fmtClock24(epochMs){
+  const d=new Date(epochMs), pad=n=>String(n).padStart(2,"0");
+  return pad(d.getHours())+":"+pad(d.getMinutes())+":"+pad(d.getSeconds());
+}
+function connState(){
+  if(loadErrors.host) return {cls:"delayed",label:"Reconnecting"};
+  if(!lastDataAt) return {cls:"delayed",label:"Connecting"};
+  if(Date.now()-lastDataAt>20000) return {cls:"delayed",label:"Data delayed"};
+  return {cls:"fresh",label:"Connected"};
+}
+function statusHtml(){
+  const st=connState();
+  const time=lastDataAt?fmtClock24(lastDataAt):"--:--:--";
+  return '<span class="conn-status '+st.cls+'" id="conn-status" role="status">'+
+    '<span class="dot'+(st.cls==="fresh"?"":" amber")+'"></span>'+
+    '<span class="conn-state">'+st.label+'</span>'+
+    '<span class="conn-sep"></span>'+
+    '<span>Last updated <span class="conn-time">'+time+'</span></span></span>';
+}
 function pageHead(title,extra){
   return '<div class="page-head"><h2>'+esc(title)+'</h2><span class="spacer"></span>'+
-         '<span class="live" id="live-updated"></span>'+(extra||"")+"</div>";
+         statusHtml()+(extra||"")+"</div>";
 }
 function markUpdated(){
-  const el=document.getElementById("live-updated");
-  if(el) el.textContent="Live · updated "+new Date().toLocaleTimeString();
+  const el=document.getElementById("conn-status");
+  if(el) el.outerHTML=statusHtml();
 }
 
 /* ---------------- Time-series charts ----------------
@@ -2190,7 +2219,7 @@ let inflight={};
 function fetchKey(key){
   if(inflight[key]) return inflight[key];
   inflight[key]=api(ENDPOINTS[key])
-    .then(data=>{cache[key]=data;delete loadErrors[key];return data;})
+    .then(data=>{cache[key]=data;delete loadErrors[key];lastDataAt=Date.now();return data;})
     .catch(error=>{loadErrors[key]=error.message||String(error);throw error;})
     .finally(()=>{
       delete inflight[key];
@@ -2274,11 +2303,15 @@ async function refreshCycle(){
 }
 function scheduleRefresh(){
   refreshTimer=setTimeout(async()=>{
+    markUpdated();  // flips to Data delayed if fetches stop landing
     await refreshCycle();
     scheduleRefresh();
   },1000);
 }
 scheduleRefresh();
+document.addEventListener("visibilitychange",()=>{
+  if(!document.hidden){ markUpdated(); refreshCycle(); }
+});
 
 </script>
 </body></html>
