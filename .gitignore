@@ -7,3 +7,4 @@ audit.log
 panel-data/
 *.muse-github-snapshot-sync.json
 *.muse-github-snapshot-sync.json.tmp-*
+SUMMARY_PROMPT.md

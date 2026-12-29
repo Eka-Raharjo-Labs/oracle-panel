@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.1.2 (2026-12-29)
+# Version: 2.2.0 (2026-12-30)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -59,7 +59,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.1.2"
+VERSION = "2.2.0"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -1103,24 +1103,46 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   input:focus,select:focus{outline:2px solid #bcd3f5;border-color:var(--blue)}
   .layout{display:flex;min-height:100vh}
   /* Sidebar */
-  aside{width:190px;flex:0 0 190px;background:var(--side);border-right:1px solid var(--border2);
-        padding:20px 16px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh}
+  aside{width:216px;flex:0 0 216px;background:var(--side);border-right:1px solid var(--border2);
+        padding:20px 14px 16px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh;overflow-y:auto}
   .brand{display:flex;align-items:center;gap:10px;padding-bottom:18px;border-bottom:1px solid var(--border2)}
   .logo{width:32px;height:32px;flex:0 0 32px;border-radius:9px;background:var(--navy);color:#fff;
         display:grid;place-items:center;font-weight:700;position:relative}
   .logo::after{content:"";position:absolute;right:3px;bottom:3px;width:8px;height:8px;
         border-radius:3px;background:var(--cyan)}
   .brand strong{font-size:16px}
-  nav{display:flex;flex-direction:column;gap:3px;margin-top:18px}
-  nav a{display:flex;align-items:center;gap:10px;color:var(--muted);border-radius:8px;
-        padding:9px 10px;font-size:14px}
-  nav a .glyph{width:16px;text-align:center;font-size:13px}
-  nav a:hover{background:var(--hover);color:var(--muted2)}
-  nav a.active{background:var(--active);color:var(--text);font-weight:600}
-  .side-foot{margin-top:auto;border-top:1px solid var(--border2);padding-top:14px}
-  .side-foot strong{font-size:13px}
-  .side-foot .specs{color:var(--muted);font-size:12px;margin:3px 0 9px;line-height:1.5}
-  .idle-line{font-size:12px;color:var(--muted)}
+  .nav-label{color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.08em;
+        text-transform:uppercase;margin:20px 10px 7px}
+  nav{display:flex;flex-direction:column;gap:2px}
+  nav a{display:flex;align-items:center;gap:11px;color:var(--muted2);border-radius:9px;
+        padding:8px 10px;font-size:14px;line-height:1}
+  nav a svg{width:19px;height:19px;flex:0 0 19px;stroke:currentColor;fill:none;
+        stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  nav a:hover{background:var(--hover);color:var(--text)}
+  nav a.active{background:var(--active);color:var(--text);font-weight:600;
+        box-shadow:inset 0 0 0 1px var(--border2)}
+  nav a.active svg{stroke:var(--blue)}
+  .side-spacer{flex:1;min-height:18px}
+  .server-card{background:var(--card);border:1px solid var(--border);border-radius:14px;
+        padding:14px;margin-top:18px}
+  .server-head{display:flex;align-items:center;gap:8px}
+  .server-head strong{font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .server-head .badge{margin-left:auto}
+  .server-rows{display:grid;gap:7px;margin-top:12px;font-size:12.5px}
+  .server-rows .row{display:flex;gap:10px}
+  .server-rows .k{color:var(--muted)}
+  .server-rows .v{margin-left:auto;font-weight:600;text-align:right;word-break:break-all}
+  .idle-block{border-top:1px solid var(--line);margin-top:12px;padding-top:11px}
+  .idle-head{display:flex;font-size:12.5px}
+  .idle-head .k{color:var(--muted)}
+  .idle-head .v{margin-left:auto;font-weight:700}
+  .idle-bar{height:6px;background:var(--track);border-radius:3px;margin-top:8px;overflow:hidden}
+  .idle-bar i{display:block;height:100%;border-radius:3px;background:var(--orange);transition:width .5s}
+  .idle-bar i.ok{background:#22c55e}
+  .idle-note{color:var(--muted);font-size:11.5px;margin-top:7px;line-height:1.45}
+  .signout{width:100%;margin-top:10px;display:flex;align-items:center;justify-content:center;gap:8px}
+  .signout svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.6;
+        stroke-linecap:round;stroke-linejoin:round}
   .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green)}
   .dot.amber{background:var(--orange)}
   /* Main */
@@ -1154,11 +1176,6 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .legend{display:flex;gap:22px;flex-wrap:wrap;margin-top:12px;font-size:12.5px}
   .legend .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
   .legend .amt{color:var(--muted);margin-left:15px}
-  .action-strip{display:flex;align-items:center;gap:12px;background:var(--strip);border-radius:11px;
-        padding:13px 15px;margin-top:16px;flex-wrap:wrap}
-  .action-strip .grow{flex:1;min-width:180px}
-  .action-strip strong{display:block;font-size:13.5px}
-  .action-strip .sub{color:var(--muted);font-size:12.5px}
   /* Memory chart */
   .mem-nums{display:flex;gap:34px;margin:16px 0 6px}
   .mem-nums .lab{color:var(--muted);font-size:12.5px}
@@ -1188,13 +1205,15 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .state.healthy,.state.running{color:var(--green)}
   .state.unhealthy,.state.exited,.state.dead{color:var(--red)}
   .state.starting,.state.created,.state.paused{color:var(--amber)}
-  /* Recommendations */
-  .recs{display:grid;gap:13px;margin-top:15px;font-size:13px}
-  .rec{display:flex;gap:10px}
-  .rec .ric{width:26px;height:26px;flex:0 0 26px;border-radius:8px;display:grid;
-            place-items:center;font-weight:700}
-  .rec strong{display:block}
-  .rec .sub{color:var(--muted)}
+  /* Projects summary */
+  .plist{display:grid;gap:0;margin-top:6px}
+  .prow{display:flex;align-items:center;gap:11px;padding:12px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .prow:last-child{border-bottom:0;padding-bottom:2px}
+  .prow .meta{min-width:150px;flex:1}
+  .prow .meta strong{display:block}
+  .prow .meta .sub{color:var(--muted);font-size:12px}
+  .prow .svc{display:flex;gap:5px;flex-wrap:wrap}
+  .prow .last{color:var(--muted);font-size:12px;flex-basis:100%;padding-left:43px}
   /* Tables / full lists */
   .toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:18px 0 14px}
   .toolbar .spacer{flex:1}
@@ -1246,9 +1265,13 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .skeleton{border-radius:14px;background:linear-gradient(100deg,var(--track) 40%,var(--hover) 50%,var(--track) 60%);
         background-size:200% 100%;animation:shimmer 1.2s infinite;min-height:120px}
   @keyframes shimmer{to{background-position:-200% 0}}
-  .theme-toggle{display:flex;gap:6px;margin:14px 0 4px}
-  .theme-toggle button{flex:1;padding:7px 0;font-size:12.5px}
-  .theme-toggle button.on{background:var(--active);border-color:var(--muted);font-weight:700}
+  .theme-toggle{display:flex;gap:4px;margin-top:12px;background:var(--chip);border-radius:10px;padding:3px}
+  .theme-toggle button{flex:1;padding:6px 0;font-size:12.5px;border:0;background:transparent;
+        display:flex;align-items:center;justify-content:center;gap:6px}
+  .theme-toggle button svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.6;
+        stroke-linecap:round;stroke-linejoin:round}
+  .theme-toggle button.on{background:var(--card);box-shadow:0 1px 4px rgba(23,35,59,.10)}
+  .theme-toggle button.on{font-weight:700;color:var(--text)}
   .detail-rows{margin-top:12px}
   /* Time-series charts (v2.1) */
   .range-switch{display:inline-flex;background:var(--chip);border-radius:9px;padding:3px;gap:2px}
@@ -1281,7 +1304,9 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
     .brand{border-bottom:0;padding-bottom:10px}
     nav{flex-direction:row;overflow-x:auto;margin-top:6px;padding-bottom:4px}
     nav a{white-space:nowrap}
-    .side-foot{display:none}
+    .server-card,.signout-form{display:none}
+    .nav-label{display:none}
+    .side-spacer{display:none}
     main{padding:18px 16px 36px}
     .grid-3,.settings-grid{grid-template-columns:1fr}
   }
@@ -1289,23 +1314,40 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
 <div class="layout">
 <aside>
   <div class="brand"><span class="logo">O</span><strong>Oracle Panel</strong></div>
+  <div class="nav-label">Menu</div>
   <nav id="main-nav">
-    <a href="#/dashboard" data-route="dashboard"><span class="glyph">▦</span>Dashboard</a>
-    <a href="#/containers" data-route="containers"><span class="glyph">▤</span>Containers</a>
-    <a href="#/projects" data-route="projects"><span class="glyph">▣</span>Projects</a>
-    <a href="#/deployments" data-route="deployments"><span class="glyph">↥</span>Deployments</a>
-    <a href="#/logs" data-route="logs"><span class="glyph">☰</span>Logs</a>
-    <a href="#/settings" data-route="settings"><span class="glyph">⚙</span>Settings</a>
+    <a href="#/dashboard" data-route="dashboard"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg>Dashboard</a>
+    <a href="#/containers" data-route="containers"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 20 7.5v9l-8 4-8-4v-9l8-4Z"/><path d="M4 7.5l8 4 8-4"/><path d="M12 11.5v9"/></svg>Containers</a>
+    <a href="#/projects" data-route="projects"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10.5Z"/></svg>Projects</a>
+    <a href="#/deployments" data-route="deployments"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 16.5v-9"/><path d="m8.2 11.2 3.8-3.8 3.8 3.8"/></svg>Deployments</a>
+    <a href="#/logs" data-route="logs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 6.5h11M8.5 12h11M8.5 17.5h11"/><circle cx="4.8" cy="6.5" r="1" fill="currentColor" stroke="none"/><circle cx="4.8" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4.8" cy="17.5" r="1" fill="currentColor" stroke="none"/></svg>Logs</a>
+    <a href="#/settings" data-route="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 3.8v2.6M12 17.6v2.6M3.8 12h2.6M17.6 12h2.6M6.2 6.2l1.8 1.8M16 16l1.8 1.8M17.8 6.2 16 8M8 16l-1.8 1.8"/></svg>Settings</a>
   </nav>
+  <div class="side-spacer"></div>
+  <div class="server-card">
+    <div class="server-head"><span class="dot" id="side-dot"></span>
+      <strong id="side-host">Server</strong><span class="badge good">Online</span></div>
+    <div class="server-rows">
+      <div class="row"><span class="k">CPU / RAM</span><span class="v" id="side-specs">Loading</span></div>
+      <div class="row"><span class="k">System</span><span class="v" id="side-os">Loading</span></div>
+      <div class="row"><span class="k">Address</span><span class="v mono" id="side-addr"></span></div>
+      <div class="row"><span class="k">Uptime</span><span class="v" id="side-uptime"></span></div>
+    </div>
+    <div class="idle-block">
+      <div class="idle-head"><span class="k">Idle watch, memory</span>
+        <span class="v" id="side-idle-value"></span></div>
+      <div class="idle-bar"><i id="side-idle-bar" style="width:0%"></i></div>
+      <div class="idle-note" id="side-idle-note"></div>
+    </div>
+  </div>
   <div class="theme-toggle" role="group" aria-label="Theme">
-    <button id="theme-light" data-theme-set="light">Light</button>
-    <button id="theme-dark" data-theme-set="dark">Dark</button>
+    <button id="theme-light" data-theme-set="light"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4"/></svg>Light</button>
+    <button id="theme-dark" data-theme-set="dark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>Dark</button>
   </div>
-  <div class="side-foot">
-    <strong id="side-host">Server</strong>
-    <div class="specs" id="side-specs">Loading server info…</div>
-    <div class="idle-line" id="side-idle"></div>
-  </div>
+  <form class="signout-form" method="post" action="/logout">
+    <input type="hidden" name="csrf" value="__CSRF__">
+    <button class="signout" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 8l-4 4 4 4M6 12h11"/></svg>Sign out</button>
+  </form>
 </aside>
 <main>
   <section class="view" id="view-dashboard"></section>
@@ -1581,21 +1623,17 @@ function renderDashboard(){
              '<span><span class="sw" style="background:#d5dbe3"></span>Free<br><span class="amt">'+fmtGB(free)+"</span></span>"+
              '<span class="muted">Docker breakdown unavailable</span>';
     }
-    const first=projects[0];
     storageCard='<div class="card"><div class="card-head"><strong>Storage &amp; Volumes</strong>'+
       '<span class="spacer"></span><span class="chip">'+fmtGB(used)+" / "+fmtGB(total)+' Used</span>'+
       '<span class="chip">'+fmtGB(free)+' Free</span></div>'+
       '<div style="font-weight:600;margin-top:16px">Boot volume</div>'+
       '<div class="segbar">'+segments+'</div><div class="legend">'+legend+"</div>"+
-      '<div class="action-strip"><span class="logo" style="width:30px;height:30px;flex-basis:30px;font-size:13px">O</span>'+
-      '<span class="grow"><strong>'+(first?"Project "+esc(first.name)+" ready":"No projects yet")+"</strong>"+
-      '<span class="sub">'+(first?"Redeploy runs docker compose pull + up -d in ~/srv/"+esc(first.relative_path)+".":
-        "Add a Compose project under ~/srv and it appears here.")+"</span></span>"+
-      (first?'<button class="primary" data-project-action="redeploy" data-key="'+esc(first.key)+
-        '" data-name="'+esc(first.name)+'">Redeploy</button>':"")+
-      '<button data-goto="projects">Manage projects</button></div></div>';
+      '</div>';
   }
 
+  if(!storageCard)
+    storageCard='<div class="card"><div class="card-head"><strong>Storage &amp; Volumes</strong></div>'+
+      '<div class="skeleton" style="margin-top:16px;min-height:150px"></div></div>';
   const memBadge=cur.mem_pct<20?'<span class="badge warn">LOW USE</span>':
                  cur.mem_pct<75?'<span class="badge good">MODERATE</span>':
                  '<span class="badge bad">HIGH</span>';
@@ -1664,33 +1702,31 @@ function renderDashboard(){
         '<div style="margin-top:14px"><button data-goto="containers">View all containers</button></div>'
       : '<div class="muted" style="margin-top:14px">No containers found.</div>')+"</div>";
 
-  const recs=[];
-  if(containers.length&&healthy===running&&running)
-    recs.push({cls:"good",glyph:"✓",bg:"#e4f6e9",fg:"#1d9d4e",title:"All containers healthy",
-      sub:containers.map(c=>c.name).join(", ")+" passing checks."});
-  const unhealthy=containers.filter(c=>c.health==="unhealthy"||c.state==="exited");
-  if(unhealthy.length)
-    recs.push({cls:"bad",glyph:"!",bg:"#fdecec",fg:"#dc2626",title:unhealthy.length+" container(s) need attention",
-      sub:unhealthy.map(c=>c.name+" ("+stateLabel(c)+")").join(", ")});
-  if(cur.mem_pct<20)
-    recs.push({cls:"warn",glyph:"!",bg:"#fdf0dc",fg:"#d97706",title:"Memory below idle line",
-      sub:cur.mem_pct+"% used. PAYG status covers reclamation risk; real workload keeps it honest."});
-  else
-    recs.push({cls:"good",glyph:"✓",bg:"#e4f6e9",fg:"#1d9d4e",title:"Memory above idle line",
-      sub:cur.mem_pct+"% used, over the 20% Always Free idle threshold."});
-  if(cur.disk_pct>=80)
-    recs.push({cls:"warn",glyph:"!",bg:"#fdf0dc",fg:"#d97706",title:"Disk filling up",
-      sub:cur.disk_pct+"% of boot volume used."});
-  if(projects.length)
-    recs.push({cls:"info",glyph:"↥",bg:"#e8f1fd",fg:"#2563eb",title:"Deploy ready",
-      sub:"Project "+projects[0].name+" can redeploy from ~/srv/"+projects[0].relative_path+"."});
-  const recCard='<div class="card"><div class="card-head"><strong>Recommendations</strong></div>'+
-    '<div class="recs">'+recs.map(r=>'<div class="rec"><span class="ric" style="background:'+r.bg+
-      ";color:"+r.fg+'">'+r.glyph+"</span><span><strong>"+esc(r.title)+'</strong>'+
-      '<span class="sub">'+esc(r.sub)+"</span></span></div>").join("")+"</div>"+
-    (projects.length?'<div style="margin-top:15px"><button class="primary" data-project-action="redeploy" data-key="'+
-      esc(projects[0].key)+'" data-name="'+esc(projects[0].name)+'">Redeploy '+esc(projects[0].name)+
-      "</button></div>":"")+"</div>";
+  const projRows=projects.slice(0,3).map(p=>{
+    const services=containers.filter(c=>c.compose_project===p.name);
+    const badges=services.length
+      ? services.map(c=>'<span class="badge '+((stateLabel(c)==="healthy"||stateLabel(c)==="running")?"good":
+          (stateLabel(c)==="unhealthy"||stateLabel(c)==="exited")?"bad":"warn")+'">'+
+          esc(c.compose_service||c.name)+"</span>").join("")
+      : '<span class="muted small">No containers</span>';
+    const last=p.last_deployment
+      ? "Last deployment: "+esc(p.last_deployment.action.replace("project.",""))+" "+
+        esc(p.last_deployment.result)+", "+esc(fmtWhen(p.last_deployment.timestamp))
+      : "Never deployed from panel";
+    const initials=p.name==="databases"?"db":serviceIcon(p.name,"").t.toLowerCase();
+    return '<div class="prow"><span class="cicon" style="background:#e8f1fd;color:#2563eb">'+
+      esc(initials)+'</span><span class="meta"><strong>'+esc(p.name)+"</strong>"+
+      '<span class="sub mono">~/srv/'+esc(p.relative_path)+"</span></span>"+
+      '<span class="svc">'+badges+"</span>"+
+      '<button class="primary" data-project-action="redeploy" data-key="'+esc(p.key)+
+      '" data-name="'+esc(p.name)+'">Redeploy</button>'+
+      '<span class="last">'+last+"</span></div>";
+  }).join("");
+  const projectsCard='<div class="card"><div class="card-head"><strong>Projects</strong>'+
+    '<span class="spacer"></span><span class="chip">'+projects.length+' project(s)</span></div>'+
+    (projects.length?'<div class="plist">'+projRows+"</div>"
+      : '<div class="muted" style="margin-top:14px">No Compose projects found under ~/srv yet.</div>')+
+    '<div style="margin-top:14px"><button data-goto="projects">View projects</button></div></div>';
 
   const netCard='<div class="card"><div class="card-head"><strong>Network</strong>'+
     '<span class="spacer"></span><span class="chip">↓ '+fmtBytes(cur.net_rx_bps)+"/s · ↑ "+
@@ -1725,7 +1761,7 @@ function renderDashboard(){
     '<div class="grid grid-2-1">'+storageCard+memoryCard+"</div>"+
     '<div class="grid grid-3" style="margin-top:14px">'+cpuCard+netCard+diskCard+"</div>"+
     '<div class="grid" style="grid-template-columns:1fr 1fr;margin-top:14px">'+
-      containersCard+recCard+"</div>";
+      containersCard+projectsCard+"</div>";
   drawDashboardCharts();
   markUpdated();
   updateSidebar(cur);
@@ -1754,12 +1790,21 @@ function drawDashboardChartsInner(){
 function drawMemChart(){ drawDashboardCharts(); }
 function updateSidebar(cur){
   if(!cur) return;
-  document.getElementById("side-host").textContent=cur.hostname;
-  document.getElementById("side-specs").innerHTML=
-    cur.cpu_count+" vCPU · "+fmtBytes(cur.mem_total)+" · "+esc(cur.arch||"")+"<br>"+esc(cur.os||"");
+  const set=(id,text)=>{const n=document.getElementById(id); if(n) n.textContent=text;};
+  set("side-host",cur.hostname);
+  set("side-specs",cur.cpu_count+" vCPU, "+fmtBytes(cur.mem_total));
+  set("side-os",((cur.os||"")+" "+(cur.arch||"")).trim());
+  set("side-addr",location.hostname);
+  set("side-uptime",fmtUptime(cur.uptime_seconds));
+  set("side-idle-value",cur.mem_pct+"%");
   const below=cur.mem_pct<20;
-  document.getElementById("side-idle").innerHTML=
-    '<span class="dot'+(below?" amber":"")+'"></span> Idle watch: memory '+cur.mem_pct+"%";
+  const bar=document.getElementById("side-idle-bar");
+  if(bar){ bar.style.width=Math.min(100,cur.mem_pct)+"%"; bar.className=below?"":"ok"; }
+  const dot=document.getElementById("side-dot");
+  if(dot) dot.className="dot"+(below?" amber":"");
+  set("side-idle-note",below
+    ? "Below the 20% idle line. Real workload keeps the VM honest."
+    : "Above the 20% idle line.");
 }
 
 /* ---------------- Containers ---------------- */
@@ -1904,7 +1949,7 @@ function renderDeployments(){
   if(data&&data.running_jobs&&data.running_jobs.length)
     body+='<div class="running-banner">Running now: '+
       data.running_jobs.map(j=>esc(j.action)+" on "+esc(j.project)).join(", ")+
-      ' — output streams in the job window when started from Projects.</div>';
+      ': output streams in the job window when started from Projects.</div>';
   const entries=data?data.entries:[];
   if(!entries.length)
     body+='<div class="empty">No deployment history yet. Redeploy a project and it is recorded here.</div>';
@@ -2042,7 +2087,7 @@ async function projectAction(key,action,name){
   if(action==="down"&&!confirm("Stop project "+name+" (docker compose down)?")) return;
   try{
     const data=await post("/api/projects/"+encodeURIComponent(key)+"/"+action);
-    openModal(name+" — "+action,"Job started…");
+    openModal(name+": "+action,"Job started…");
     pollJob(data.job_id);
   }catch(error){ toast(error.message,true); }
 }
@@ -2061,7 +2106,7 @@ async function pollJob(jobId){
   }catch(error){ toast(error.message,true); }
 }
 async function showLogsModal(id,name){
-  openModal(name+" — logs (last 200 lines)","Loading…");
+  openModal(name+": logs (last 200 lines)","Loading…");
   try{
     const r=await fetchWithTimeout("/api/containers/"+encodeURIComponent(id)+"/logs?tail=200",{},15000);
     if(!r.ok) throw new Error("HTTP "+r.status);
@@ -2192,7 +2237,7 @@ function prefetchAll(){
 function applyRoute(){
   const name=(location.hash.replace(/^#\\//,"")||"dashboard").split("?")[0];
   route=ROUTES.includes(name)?name:"dashboard";
-  document.title="Oracle Panel — "+TITLES[route];
+  document.title="Oracle Panel: "+TITLES[route];
   document.querySelectorAll("#main-nav a").forEach(a=>
     a.classList.toggle("active",a.dataset.route===route));
   ROUTES.forEach(r=>

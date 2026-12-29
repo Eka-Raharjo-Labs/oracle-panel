@@ -10,38 +10,38 @@ in-memory cache and the UI switches views instantly from memory.
 
 ## Features
 
-- **Dashboard** — storage breakdown (system, Docker images, volumes,
+- **Dashboard**: storage breakdown (system, Docker images, volumes,
   container layers, build cache, free), memory & swap with
   used/available/cached/buffers, CPU with per-core usage and load average,
-  network throughput and totals, container summary, and recommendations
-  computed from real state.
-- **Time-series charts with peaks** — CPU, memory/swap, network
+  network throughput and totals, container summary, and a projects
+  summary with service status and last deployment.
+- **Time-series charts with peaks**: CPU, memory/swap, network
   download/upload, and disk usage are graphed Hostinger-style with gradient
   fills, a marked peak dot, and min/avg/peak captions. A 5m/15m/1h range
   selector slices the cached series locally; hover any chart for a
   crosshair tooltip with time and value. History is kept in memory
   (host/network/containers 1 hour, storage 24 hours) and served from
   `GET /api/history?range=5m|15m|1h` with per-series min/avg/peak.
-- **Containers** — every container with state/health, CPU, RAM used vs
+- **Containers**: every container with state/health, CPU, RAM used vs
   limit, ports, created time, and per-container CPU/RAM sparkline charts
   with peak labels; search filter; start/stop/restart; logs.
-- **Projects** — Compose projects auto-discovered under `~/srv`
+- **Projects**: Compose projects auto-discovered under `~/srv`
   (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`,
   up to 3 levels deep). Redeploy runs exactly
-  `docker compose pull && docker compose up -d` in the project directory —
+  `docker compose pull && docker compose up -d` in the project directory,
   identical to doing it over SSH. Compose files stay the source of truth.
-- **Deployments** — history from the panel audit log, newest first.
-- **Logs** — pick a container, tail 100–1000 lines, auto-refresh, copy,
+- **Deployments**: history from the panel audit log, newest first.
+- **Logs**: pick a container, tail 100 to 1000 lines, auto-refresh, copy,
   download.
-- **Settings** — panel and server info, read-only.
-- **Light and dark mode** — toggle in the sidebar, stored per browser,
+- **Settings**: panel and server info, read-only.
+- **Light and dark mode**: toggle in the sidebar, stored per browser,
   follows your system preference on first visit.
-- **Fast view switching** — host metrics sample every 2s, containers every
+- **Fast view switching**: host metrics sample every 2s, containers every
   5s, projects every 15s, storage every 60s, all in background threads.
   API responses serve the cache instantly with `updated_at`/`stale`
   metadata; the frontend renders from memory and refreshes behind you.
 
-## Security — read this first
+## Security: read this first
 
 > **This panel controls Docker, which is root-equivalent on the host.**
 > Anyone who can sign in can start/stop containers and redeploy projects.
@@ -98,8 +98,8 @@ Environment variables, normally in `/etc/oracle-panel.env`:
 | --- | --- | --- |
 | `PANEL_BIND` | `127.0.0.1` | Bind address. Set to your Tailscale/VPN IP. |
 | `PANEL_PORT` | `8080` | Bind port. |
-| `PANEL_PASSWORD_HASH` | — | PBKDF2 hash (required). |
-| `PANEL_SESSION_SECRET` | — | Session signing secret (required). |
+| `PANEL_PASSWORD_HASH` | none | PBKDF2 hash (required). |
+| `PANEL_SESSION_SECRET` | none | Session signing secret (required). |
 | `PANEL_SRV_DIR` | `~/srv` | Compose projects root. |
 | `PANEL_AUDIT_LOG` | `~/srv/panel-data/audit.log` | Audit log path. |
 | `PANEL_DOCKER_SOCK` | `/var/run/docker.sock` | Docker socket. |
@@ -109,29 +109,35 @@ Change the admin password with
 
 ## How it works
 
-- `panel.py` — the whole app: threaded stdlib HTTP server, Docker Engine
+- `panel.py`: the whole app: threaded stdlib HTTP server, Docker Engine
   API over the unix socket, background cache samplers, embedded frontend
   (hash-routed views, light/dark themes, no external assets).
-- `install-panel-oracle-batam-1.sh` — first-time systemd install.
-- `update.sh` — git pull + restart + health check.
+- `install-panel-oracle-batam-1.sh`: first-time systemd install.
+- `update.sh`: git pull + restart + health check.
 
 Manual deploys are unaffected: if the panel is down, your containers and
 `docker compose` workflow keep working exactly as before.
 
 ## Changelog
 
-- **2.1.2** — Fix browser tab spinner spinning forever: refresh cycles no
+- **2.2.0**: Layout polish. Dashboard drops the Recommendations card for a
+  balanced Projects summary card, sidebar gets macOS-style SVG icons and a
+  redesigned server card at the bottom (status, specs, address, uptime,
+  idle-watch memory bar, theme toggle, sign out), and emdash characters
+  are removed from UI and docs.
+
+- **2.1.2**: Fix browser tab spinner spinning forever: refresh cycles no
   longer overlap, each data source refreshes on its own interval (host 5s,
   containers 10s, history 15s, storage 30s), refresh pauses while the tab
   is hidden, history payloads are downsampled to at most ~300 points per
   series, responses are gzip-compressed, and a real favicon is served.
-- **2.1.1** — Fix dashboard stuck on skeleton: each data source now renders
+- **2.1.1**: Fix dashboard stuck on skeleton: each data source now renders
   independently as it arrives, fetches time out after 4s with automatic
   retry, and a failed host fetch shows an error state instead of an
   endless skeleton.
-- **2.1.0** — Time-series charts with peaks (5m/15m/1h), dark mode,
+- **2.1.0**: Time-series charts with peaks (5m/15m/1h), dark mode,
   background cache so view switching never waits on Docker.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
