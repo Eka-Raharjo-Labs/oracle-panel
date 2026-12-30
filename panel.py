@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.4.0 (2026-12-30)
+# Version: 2.4.1 (2026-12-30)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -60,7 +60,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -1677,12 +1677,62 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .trow .badge{margin-left:auto}
   .running-banner{background:var(--info-bg);border:1px solid var(--blue);color:var(--blue);border-radius:12px;
         padding:13px 16px;margin-bottom:14px;font-size:13.5px}
-  /* Logs */
+  /* Logs & custom dropdowns */
   .log-term{background:#10161f;color:#d6e2ee;border-radius:14px;padding:16px;
         font-family:var(--font-sans);font-size:12.5px;font-variant-numeric:tabular-nums;
         line-height:1.6;white-space:pre-wrap;word-break:break-word;
         height:min(62vh,640px);overflow:auto}
-  .toggle{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--muted2);cursor:pointer}
+  .cselect{position:relative;display:inline-block;max-width:100%}
+  .cselect-btn{display:inline-flex;align-items:center;gap:9px;min-height:36px;
+        padding:6px 11px 6px 12px;border-radius:10px;background:var(--card);
+        border:1px solid var(--input-border);color:var(--text);font-size:13.5px;
+        font-weight:500;cursor:pointer;text-align:left;max-width:100%;
+        font-variant-numeric:tabular-nums;transition:border-color .15s,background .15s}
+  .cselect-btn:hover{border-color:var(--muted);background:var(--hover)}
+  .cselect.open .cselect-btn{border-color:var(--blue);box-shadow:0 0 0 3px rgba(59,130,246,.14);background:var(--card)}
+  .cselect-btn:disabled{opacity:.5;cursor:default}
+  .cselect-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+  .cselect-meta{color:var(--muted);font-size:12px;font-weight:500;white-space:nowrap}
+  .cselect-chev{width:15px;height:15px;flex:0 0 15px;color:var(--muted);stroke:currentColor;
+        fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;
+        transition:transform .16s ease}
+  .cselect.open .cselect-chev{transform:rotate(180deg);color:var(--text)}
+  .cselect-menu{position:absolute;top:calc(100% + 6px);left:0;min-width:100%;width:max-content;
+        max-width:min(360px,calc(100vw - 32px));max-height:290px;overflow-y:auto;
+        background:var(--card);border:1px solid var(--border);border-radius:12px;
+        padding:5px;box-shadow:0 12px 32px rgba(23,35,59,.14);z-index:35;display:none}
+  [data-theme="dark"] .cselect-menu{box-shadow:0 14px 36px rgba(0,0,0,.46)}
+  .cselect.open .cselect-menu{display:block}
+  .cselect-opt{width:100%;display:flex;align-items:center;gap:9px;padding:8px 10px;
+        border:0;border-radius:8px;background:transparent;color:var(--text);
+        font-size:13px;font-weight:500;text-align:left;cursor:pointer;
+        font-variant-numeric:tabular-nums}
+  .cselect-opt:hover{background:var(--hover);border:0}
+  .cselect-opt.selected{background:var(--active);font-weight:600}
+  .cselect-opt-main{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+  .cselect-opt-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cselect-opt-sub{font-size:11.5px;font-weight:400;color:var(--muted);
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cselect-check{width:15px;height:15px;flex:0 0 15px;color:var(--blue);stroke:currentColor;
+        fill:none;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round}
+  .sdot{width:8px;height:8px;border-radius:50%;flex:0 0 8px;display:inline-block}
+  .sdot.good{background:var(--green)}
+  .sdot.warn{background:var(--amber)}
+  .sdot.bad{background:var(--red)}
+  .cselect-container .cselect-btn{min-width:230px}
+  .cselect-tail .cselect-btn{min-width:146px}
+  .toggle{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:500;
+        color:var(--muted2);cursor:pointer;user-select:none;padding:4px 2px}
+  .toggle input{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
+  .switch-track{width:34px;height:20px;border-radius:999px;background:var(--track);
+        border:1px solid var(--input-border);position:relative;flex:0 0 34px;
+        transition:background .16s,border-color .16s}
+  .switch-track::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;
+        border-radius:50%;background:var(--card);box-shadow:0 1px 3px rgba(23,35,59,.2);
+        transition:transform .16s ease}
+  .toggle input:checked + .switch-track{background:var(--blue);border-color:var(--blue)}
+  .toggle input:checked + .switch-track::after{transform:translateX(14px);background:#fff}
+  .toggle input:focus-visible + .switch-track{outline:2px solid #bcd3f5;outline-offset:2px}
   /* Settings */
   .settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:18px;align-items:stretch}
   /* Modal + toast */
@@ -1852,6 +1902,9 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
     .toolbar{gap:8px}
     .toolbar input[type=search]{min-width:0;flex:1}
     .toolbar select{flex:1;min-width:0}
+    .cselect{flex:1 1 180px;min-width:0}
+    .cselect-container .cselect-btn,.cselect-tail .cselect-btn{min-width:0;width:100%;min-height:44px}
+    .cselect-menu{min-width:100%;width:100%;max-width:none}
     .full-row{flex-direction:column;align-items:stretch;gap:9px;padding:14px 16px}
     .full-row .meta{min-width:0}
     .container-row,.project-row{padding:14px 16px}
@@ -2901,6 +2954,22 @@ function renderDeployments(){
 }
 
 /* ---------------- Logs ---------------- */
+let openDropdown=null;
+const CHEV_SVG='<svg class="cselect-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+const CHECK_SVG='<svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+function stateTone(c){
+  const s=stateLabel(c);
+  return (s==="healthy"||s==="running")?"good":(s==="unhealthy"||s==="exited"||s==="dead")?"bad":"warn";
+}
+function closeDropdowns(){
+  if(!openDropdown) return;
+  openDropdown=null;
+  document.querySelectorAll(".cselect.open").forEach(el=>{
+    el.classList.remove("open");
+    const b=el.querySelector(".cselect-btn");
+    if(b) b.setAttribute("aria-expanded","false");
+  });
+}
 function renderLogs(){
   const el=document.getElementById("view-logs");
   const containers=cache.containers?cache.containers.containers:[];
@@ -2908,20 +2977,59 @@ function renderLogs(){
     const first=containers.find(c=>c.state==="running")||containers[0];
     logSelection.id=first.id; logSelection.name=first.name;
   }
-  const options=containers.map(c=>'<option value="'+esc(c.id)+'" data-name="'+esc(c.name)+'"'+
-    (c.id===logSelection.id?" selected":"")+">"+esc(c.name)+" ("+esc(stateLabel(c))+")</option>").join("");
+  const active=containers.find(c=>c.id===logSelection.id)||containers[0]||null;
+  if(active){ logSelection.id=active.id; logSelection.name=active.name; }
+  const containerOpts=containers.map(c=>{
+    const sel=c.id===logSelection.id;
+    const tone=stateTone(c);
+    return '<button type="button" class="cselect-opt'+(sel?" selected":"")+
+      '" role="option" aria-selected="'+(sel?"true":"false")+
+      '" data-log-pick-container="'+esc(c.id)+'" data-name="'+esc(c.name)+'">'+
+      '<span class="sdot '+tone+'"></span>'+
+      '<span class="cselect-opt-main"><span class="cselect-opt-title">'+esc(c.name)+'</span>'+
+      '<span class="cselect-opt-sub">'+esc(c.image)+'</span></span>'+
+      '<span class="badge '+tone+'">'+esc(stateLabel(c).toUpperCase())+'</span>'+
+      (sel?CHECK_SVG:"")+
+      '</button>';
+  }).join("");
+  const containerDropdown=
+    '<div class="cselect cselect-container'+(openDropdown==="log-container"?" open":"")+'" data-cselect="log-container">'+
+    '<button type="button" class="cselect-btn" data-cselect-toggle="log-container" aria-haspopup="listbox" aria-expanded="'+
+    (openDropdown==="log-container"?"true":"false")+'" '+(containers.length?"":"disabled")+'>'+
+    (active
+      ? '<span class="sdot '+stateTone(active)+'"></span>'+
+        '<span class="cselect-label">'+esc(active.name)+'</span>'+
+        '<span class="cselect-meta">'+esc(stateLabel(active))+'</span>'
+      : '<span class="cselect-label">No containers</span>')+
+    CHEV_SVG+'</button>'+
+    '<div class="cselect-menu" role="listbox" aria-label="Container">'+containerOpts+'</div></div>';
+
+  const tailOpts=[100,200,500,1000].map(n=>{
+    const sel=n===logSelection.tail;
+    return '<button type="button" class="cselect-opt'+(sel?" selected":"")+
+      '" role="option" aria-selected="'+(sel?"true":"false")+
+      '" data-log-pick-tail="'+n+'">'+
+      '<span class="cselect-opt-main"><span class="cselect-opt-title">Last '+n+' lines</span></span>'+
+      (sel?CHECK_SVG:"")+'</button>';
+  }).join("");
+  const tailDropdown=
+    '<div class="cselect cselect-tail'+(openDropdown==="log-tail"?" open":"")+'" data-cselect="log-tail">'+
+    '<button type="button" class="cselect-btn" data-cselect-toggle="log-tail" aria-haspopup="listbox" aria-expanded="'+
+    (openDropdown==="log-tail"?"true":"false")+'">'+
+    '<span class="cselect-label">Last '+logSelection.tail+' lines</span>'+
+    CHEV_SVG+'</button>'+
+    '<div class="cselect-menu" role="listbox" aria-label="Line count">'+tailOpts+'</div></div>';
+
   el.innerHTML=pageHead("Logs")+
     '<div class="hero-title">Container Logs</div>'+
     '<div class="hero-sub">Tail of stdout and stderr from the Docker API.</div>'+
     (cache.containers&&cache.containers.error
       ? '<div class="error-box">'+esc(cache.containers.error)+"</div>" : "")+
     '<div class="toolbar">'+
-    '<select id="log-container" '+(containers.length?"":"disabled")+">"+options+"</select>"+
-    '<select id="log-tail">'+[100,200,500,1000].map(n=>'<option value="'+n+'"'+
-      (n===logSelection.tail?" selected":"")+">Last "+n+" lines</option>").join("")+"</select>"+
+    containerDropdown+tailDropdown+
     '<button data-log-refresh>Refresh</button>'+
     '<label class="toggle"><input type="checkbox" id="log-auto"'+
-      (logSelection.auto?" checked":"")+"> Auto-refresh 5s</label>"+
+      (logSelection.auto?" checked":"")+'><span class="switch-track"></span>Auto-refresh 5s</label>'+
     '<span class="spacer"></span>'+
     '<button data-log-copy>Copy</button><button data-log-download>Download</button></div>'+
     (containers.length
@@ -2929,16 +3037,6 @@ function renderLogs(){
       : '<div class="empty">No containers available.</div>');
   const term=document.getElementById("log-term");
   if(term) term.scrollTop=term.scrollHeight;
-  const sel=document.getElementById("log-container");
-  if(sel) sel.addEventListener("change",()=>{
-    logSelection.id=sel.value;
-    logSelection.name=sel.selectedOptions[0].dataset.name||"";
-    fetchLogs();
-  });
-  const tail=document.getElementById("log-tail");
-  if(tail) tail.addEventListener("change",()=>{
-    logSelection.tail=Number(tail.value); fetchLogs();
-  });
   const auto=document.getElementById("log-auto");
   if(auto) auto.addEventListener("change",()=>{ logSelection.auto=auto.checked; });
   markUpdated();
@@ -3167,9 +3265,42 @@ document.getElementById("modal-backdrop").addEventListener("click",event=>{
   if(event.target.id==="modal-backdrop") closeModal();
 });
 document.addEventListener("keydown",event=>{
-  if(event.key==="Escape"){ closeModal(); closeSheet(); }
+  if(event.key==="Escape"){ closeModal(); closeSheet(); closeDropdowns(); }
 });
 document.addEventListener("click",event=>{
+  const ddToggle=event.target.closest("[data-cselect-toggle]");
+  if(ddToggle){
+    const name=ddToggle.dataset.cselectToggle;
+    const next=openDropdown===name?null:name;
+    closeDropdowns();
+    if(next){
+      openDropdown=next;
+      const box=document.querySelector('[data-cselect="'+next+'"]');
+      if(box){
+        box.classList.add("open");
+        ddToggle.setAttribute("aria-expanded","true");
+      }
+    }
+    return;
+  }
+  const pickContainer=event.target.closest("[data-log-pick-container]");
+  if(pickContainer){
+    logSelection.id=pickContainer.dataset.logPickContainer;
+    logSelection.name=pickContainer.dataset.name||"";
+    closeDropdowns();
+    renderLogs();
+    fetchLogs();
+    return;
+  }
+  const pickTail=event.target.closest("[data-log-pick-tail]");
+  if(pickTail){
+    logSelection.tail=Number(pickTail.dataset.logPickTail)||200;
+    closeDropdowns();
+    renderLogs();
+    fetchLogs();
+    return;
+  }
+  if(!event.target.closest(".cselect")) closeDropdowns();
   const sheetTab=event.target.closest("[data-sheet-tab]");
   if(sheetTab&&sheetState.mode==="new"){
     sheetState.tab=sheetTab.dataset.sheetTab;
@@ -3251,7 +3382,8 @@ function renderRoute(){
   try{
     if(cache.host) updateSidebar(cache.host.current);
     const searchFocused=document.activeElement&&document.activeElement.id==="container-search";
-    if(!(route==="containers"&&searchFocused)) RENDERERS[route]();
+    const logMenuOpen=route==="logs"&&Boolean(openDropdown);
+    if(!(route==="containers"&&searchFocused)&&!logMenuOpen) RENDERERS[route]();
   }catch(error){
     console.error("render failed",error);
     const el=document.getElementById("view-"+route);

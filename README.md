@@ -131,6 +131,11 @@ Manual deploys are unaffected: if the panel is down, your containers and
 
 ## Changelog
 
+- **2.4.1**: Custom macOS-style dropdowns and pill switch on Container
+  Logs. Replaced native browser select menus with custom popovers showing
+  container status dots, image names, state badges, and active checkmarks,
+  plus a clean toggle switch for auto-refresh.
+
 - **2.4.0**: Direct Compose project management, Git clone/deploy, and
   layout + typography overhaul.
   - **Projects create, edit, and Git deploy**: create new project
