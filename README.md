@@ -16,8 +16,8 @@ in-memory cache and the UI switches views instantly from memory.
   network throughput and totals, container summary, and a projects
   summary with service status and last deployment.
 - **Time-series charts with peaks**: CPU, memory/swap, network
-  download/upload, and disk usage are graphed Hostinger-style with gradient
-  fills, a marked peak dot, and min/avg/peak captions. A 5m/15m/1h range
+  download/upload, and disk usage are graphed with flat tinted fills, a
+  marked peak dot, and min/avg/peak captions. A 5m/15m/1h range
   selector slices the cached series locally; hover any chart for a
   crosshair tooltip with time and value. History is kept in memory
   (host/network/containers 1 hour, storage 24 hours) and served from
@@ -27,9 +27,13 @@ in-memory cache and the UI switches views instantly from memory.
   with peak labels; search filter; start/stop/restart; logs.
 - **Projects**: Compose projects auto-discovered under `~/srv`
   (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`,
-  up to 3 levels deep). Redeploy runs exactly
-  `docker compose pull && docker compose up -d` in the project directory,
-  identical to doing it over SSH. Compose files stay the source of truth.
+  up to 3 levels deep). Create new project directories with a Compose
+  editor, clone a Git repository directly into `~/srv`, edit existing
+  Compose files with `docker compose config -q` validation, optionally
+  write a mode-600 `.env` (write-only, never displayed), and deploy with
+  `docker compose pull && docker compose up -d` (or `git pull --ff-only`
+  plus redeploy for Git projects). Compose files on disk stay the source
+  of truth.
 - **Deployments**: history from the panel audit log, newest first.
 - **Logs**: pick a container, tail 100 to 1000 lines, auto-refresh, copy,
   download.
@@ -126,6 +130,25 @@ Manual deploys are unaffected: if the panel is down, your containers and
 `docker compose` workflow keep working exactly as before.
 
 ## Changelog
+
+- **2.4.0**: Direct Compose project management, Git clone/deploy, and
+  layout + typography overhaul.
+  - **Projects create, edit, and Git deploy**: create new project
+    directories under `~/srv` with a Compose YAML editor or clone a Git
+    repository (`https://`, `http://`, `ssh://`, or `git@host:org/repo`),
+    validate Compose syntax with `docker compose config -q`, edit
+    existing Compose files, write optional mode-600 `.env` files
+    (write-only, never read back or displayed), and run `Git Pull &
+    Deploy` (`git pull --ff-only && docker compose pull && docker compose
+    up -d`) for Git-backed projects.
+  - **Layout alignment & responsive fix**: fixed non-scrolling desktop
+    sidebar with zero horizontal overflow, clean bottom bar below 1024px,
+    compact balanced Storage & Volumes and Memory & Swap cards, aligned
+    Row 2 hero metrics and charts, structured 4-column metric strip on
+    Containers with a solid red Stop button, and balanced 2x2 Settings.
+  - **macOS SF Pro typography, zero mono, zero gradients**: replaced all
+    monospace fonts with SF Pro plus tabular numbers, removed CSS/canvas
+    gradients and glyph icons.
 
 - **2.3.0**: Balanced dashboard layout on a dense 12-column grid.
   Storage card gains per-category breakdown rows with mini bars, a

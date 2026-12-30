@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.3.0 (2026-12-30)
+# Version: 2.4.0 (2026-12-30)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -51,6 +51,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -59,7 +60,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -82,6 +83,11 @@ STORAGE_HISTORY_SAMPLES = 1440  # 24 hours at 60s intervals
 HISTORY_RANGES = {"5m": 300, "15m": 900, "1h": 3600}
 COMPOSE_FILENAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 CONTAINER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+PROJECT_PATH_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*){0,2}$")
+GIT_SCP_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[A-Za-z0-9._/@-]+$")
+GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$")
+RESERVED_PROJECT_DIRS = ("panel", "panel-data")
+MAX_COMPOSE_BYTES = 256 * 1024
 
 
 def log(message):
@@ -849,30 +855,209 @@ def _project_name(compose_file):
     return re.sub(r"[^a-z0-9_-]", "", compose_file.parent.name.lower()) or compose_file.parent.name
 
 
+def _project_record(root_path, filename):
+    rel = root_path.relative_to(SRV_DIR).as_posix()
+    compose_file = root_path / filename
+    return {
+        "key": base64.urlsafe_b64encode(rel.encode()).decode(),
+        "name": _project_name(compose_file),
+        "dir_name": root_path.name,
+        "path": str(root_path),
+        "relative_path": rel,
+        "compose_file": filename,
+        "is_git": (root_path / ".git").exists(),
+        "has_env": (root_path / ".env").is_file(),
+    }
+
+
+def validate_project_path(raw_path):
+    """Validate a relative project directory under SRV_DIR.
+
+    Returns (normalized_rel, target_path, error_message).
+    """
+    rel = (raw_path or "").strip().strip("/")
+    if not rel or "\\" in rel:
+        return None, None, "Project directory is required (use lowercase letters, digits, hyphens, or /)."
+    if not PROJECT_PATH_RE.match(rel):
+        return (
+            None,
+            None,
+            "Invalid directory name. Use lowercase letters, digits, '.', '_', '-', up to 3 levels deep.",
+        )
+    parts = rel.split("/")
+    if any(part in (".", "..") or part.startswith(".") for part in parts):
+        return None, None, "Hidden or relative path segments are not allowed."
+    if parts[0] in RESERVED_PROJECT_DIRS:
+        return None, None, f"Directory '{parts[0]}' is reserved for panel files."
+    srv_root = SRV_DIR.resolve()
+    target = (srv_root / rel).resolve()
+    if srv_root not in target.parents:
+        return None, None, "Project directory must stay inside ~/srv."
+    audit_parent = AUDIT_LOG.parent.resolve()
+    if (
+        target == audit_parent
+        or target in audit_parent.parents
+        or (srv_root in audit_parent.parents and audit_parent in target.parents)
+    ):
+        return None, None, "Project directory cannot overlap the panel audit log directory."
+    return rel, target, None
+
+
+def validate_git_url(raw_url):
+    url = (raw_url or "").strip()
+    if not url or len(url) > 500:
+        return None, "Repository URL is required."
+    if url.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return None, "Invalid repository URL."
+    if url.startswith(("https://", "http://", "ssh://")):
+        parsed = urlparse(url)
+        if not parsed.netloc:
+            return None, "Repository URL must include a host."
+        return url, None
+    if GIT_SCP_RE.match(url) and ".." not in url:
+        return url, None
+    return None, "Use an https://, http://, ssh://, or git@host:org/repo.git URL."
+
+
+def validate_git_branch(raw_branch):
+    branch = (raw_branch or "").strip()
+    if not branch:
+        return "", None
+    if ".." in branch or branch.endswith("/") or not GIT_BRANCH_RE.match(branch):
+        return None, "Invalid branch name."
+    return branch, None
+
+
+def _write_env_file(project_dir, env_content):
+    """Write .env with mode 0600. Contents are never read back or logged."""
+    if not env_content or not env_content.strip():
+        return False
+    text = env_content.replace("\r\n", "\n")
+    if not text.endswith("\n"):
+        text += "\n"
+    env_path = Path(project_dir) / ".env"
+    with open(env_path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError:
+        pass
+    return True
+
+
+def validate_compose_content(content, project_dir=None):
+    """Validate Compose YAML size and syntax using `docker compose config -q` when available."""
+    if not isinstance(content, str) or not content.strip():
+        return "Compose file cannot be empty."
+    raw = content.encode("utf-8")
+    if len(raw) > MAX_COMPOSE_BYTES:
+        return f"Compose file exceeds the {MAX_COMPOSE_BYTES // 1024} KiB limit."
+    if not re.search(r"(?m)^\s*services\s*:", content):
+        return "Compose file must define a top-level 'services:' section."
+    tmp_path = None
+    try:
+        work_dir = Path(project_dir) if project_dir and Path(project_dir).is_dir() else None
+        if work_dir:
+            tmp_path = work_dir / f".oracle-panel-check-{secrets.token_hex(4)}.yaml"
+            tmp_path.write_text(content, encoding="utf-8")
+            cwd = str(work_dir)
+        else:
+            fd, name = tempfile.mkstemp(prefix="oracle-panel-", suffix=".yaml")
+            os.close(fd)
+            tmp_path = Path(name)
+            tmp_path.write_text(content, encoding="utf-8")
+            cwd = str(tmp_path.parent)
+        proc = subprocess.run(
+            ["docker", "compose", "-f", str(tmp_path), "config", "-q"],
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "Invalid Compose YAML").strip()
+            return f"Compose validation failed: {err[:400]}"
+    except FileNotFoundError:
+        # Docker CLI not installed on this host (e.g. local Windows preview).
+        pass
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"WARNING: compose validation skipped: {exc}")
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return None
+
+
+def create_project(raw_path, compose_file, content, env_content=""):
+    rel, target, error = validate_project_path(raw_path)
+    if error:
+        return None, error, 400
+    filename = (compose_file or "compose.yaml").strip()
+    if filename not in COMPOSE_FILENAMES:
+        return None, f"Compose filename must be one of: {', '.join(COMPOSE_FILENAMES)}.", 400
+    if target.exists():
+        return None, f"Directory ~/srv/{rel} already exists.", 409
+    content_text = content.replace("\r\n", "\n")
+    if not content_text.endswith("\n"):
+        content_text += "\n"
+    val_err = validate_compose_content(content_text)
+    if val_err:
+        return None, val_err, 400
+    try:
+        target.mkdir(parents=True, exist_ok=False)
+        (target / filename).write_text(content_text, encoding="utf-8")
+        _write_env_file(target, env_content)
+    except OSError as exc:
+        return None, f"Failed to write project files: {exc}", 500
+    project = _project_record(target, filename)
+    audit("project.create", rel, "succeeded")
+    refresh_caches_soon()
+    return project, None, 201
+
+
+def update_project_compose(project, content, env_content=""):
+    target = Path(project["path"])
+    compose_path = target / project["compose_file"]
+    content_text = content.replace("\r\n", "\n")
+    if not content_text.endswith("\n"):
+        content_text += "\n"
+    val_err = validate_compose_content(content_text, project_dir=target)
+    if val_err:
+        return None, val_err, 400
+    try:
+        tmp = target / f".{project['compose_file']}.tmp-{secrets.token_hex(4)}"
+        tmp.write_text(content_text, encoding="utf-8")
+        os.replace(tmp, compose_path)
+        _write_env_file(target, env_content)
+    except OSError as exc:
+        return None, f"Failed to save compose file: {exc}", 500
+    updated = _project_record(target, project["compose_file"])
+    audit("project.update", project["relative_path"], "succeeded")
+    refresh_caches_soon()
+    return updated, None, 200
+
+
 def discover_projects():
     projects = []
     if not SRV_DIR.is_dir():
         return projects
     for root, dirs, files in os.walk(SRV_DIR):
         root_path = Path(root)
-        depth = len(root_path.relative_to(SRV_DIR).parts)
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        rel_parts = root_path.relative_to(SRV_DIR).parts
+        depth = len(rel_parts)
+        dirs[:] = [
+            d for d in dirs
+            if not d.startswith(".") and not (depth == 0 and d in RESERVED_PROJECT_DIRS)
+        ]
         if depth >= 3:
             dirs[:] = []
         for filename in COMPOSE_FILENAMES:
             if filename in files:
-                compose_file = root_path / filename
-                rel = str(root_path.relative_to(SRV_DIR))
-                projects.append(
-                    {
-                        "key": base64.urlsafe_b64encode(rel.encode()).decode(),
-                        "name": _project_name(compose_file),
-                        "dir_name": root_path.name,
-                        "path": str(root_path),
-                        "relative_path": rel,
-                        "compose_file": filename,
-                    }
-                )
+                projects.append(_project_record(root_path, filename))
                 break
     projects.sort(key=lambda p: p["relative_path"])
     return projects
@@ -920,6 +1105,30 @@ class JobManager:
         thread.start()
         return job, None
 
+    def start_clone(self, rel, target, repo_url, branch="", env_content="", deploy=False):
+        with self._lock:
+            for job in self.jobs.values():
+                if job["project"] == rel and job["status"] == "running":
+                    return None, "A job is already running for this project."
+            job_id = secrets.token_hex(6)
+            job = {
+                "id": job_id,
+                "project": rel,
+                "action": "clone",
+                "status": "running",
+                "started_at": int(time.time()),
+                "finished_at": None,
+                "output": [],
+            }
+            self.jobs[job_id] = job
+        thread = threading.Thread(
+            target=self._run_clone,
+            args=(job, rel, target, repo_url, branch, env_content, deploy),
+            daemon=True,
+        )
+        thread.start()
+        return job, None
+
     def list_running(self):
         with self._lock:
             return [
@@ -941,10 +1150,37 @@ class JobManager:
             if len(job["output"]) > 500:
                 del job["output"][: len(job["output"]) - 500]
 
+    def _run_cmd(self, job, command, cwd):
+        self._append(job, f"$ {' '.join(command)}  (in {cwd})")
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        try:
+            proc = subprocess.Popen(
+                command,
+                cwd=str(cwd),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                self._append(job, line)
+            return_code = proc.wait()
+        except OSError as exc:
+            self._append(job, f"ERROR: cannot run {command[0]}: {exc}")
+            return 1
+        if return_code != 0:
+            self._append(job, f"Command failed with exit code {return_code}.")
+        return return_code
+
     def _run(self, job, project, action):
         compose = ["docker", "compose", "-f", project["compose_file"]]
         if action == "redeploy":
             commands = [compose + ["pull"], compose + ["up", "-d"]]
+        elif action == "git-deploy":
+            commands = [["git", "pull", "--ff-only"], compose + ["pull"], compose + ["up", "-d"]]
         elif action == "up":
             commands = [compose + ["up", "-d"]]
         elif action == "down":
@@ -954,25 +1190,7 @@ class JobManager:
         audit(f"project.{action}", project["relative_path"], "started")
         success = True
         for command in commands:
-            self._append(job, f"$ {' '.join(command)}  (in {project['path']})")
-            try:
-                proc = subprocess.Popen(
-                    command,
-                    cwd=project["path"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                )
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    self._append(job, line)
-                return_code = proc.wait()
-            except OSError as exc:
-                self._append(job, f"ERROR: cannot run docker compose: {exc}")
-                return_code = 1
-            if return_code != 0:
-                self._append(job, f"Command failed with exit code {return_code}.")
+            if self._run_cmd(job, command, project["path"]) != 0:
                 success = False
                 break
         with self._lock:
@@ -983,6 +1201,48 @@ class JobManager:
             project["relative_path"],
             "succeeded" if success else "failed",
         )
+        refresh_caches_soon()
+
+    def _run_clone(self, job, rel, target, repo_url, branch, env_content, deploy):
+        audit("project.clone", rel, "started")
+        success = True
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._append(job, f"ERROR: cannot create parent directory: {exc}")
+            success = False
+        if success:
+            cmd = ["git", "clone"]
+            if branch:
+                cmd += ["--branch", branch]
+            cmd += ["--", repo_url, str(target)]
+            if self._run_cmd(job, cmd, target.parent) != 0:
+                success = False
+        if success and env_content and env_content.strip():
+            try:
+                _write_env_file(target, env_content)
+                self._append(job, "Wrote .env (mode 600; contents hidden).")
+            except OSError as exc:
+                self._append(job, f"ERROR: cannot write .env: {exc}")
+                success = False
+        if success and deploy:
+            compose_name = next((f for f in COMPOSE_FILENAMES if (target / f).is_file()), None)
+            if not compose_name:
+                self._append(
+                    job,
+                    "No Compose file (compose.yaml / docker-compose.yml) found in repository root.",
+                )
+                success = False
+            else:
+                compose = ["docker", "compose", "-f", compose_name]
+                for command in (compose + ["pull"], compose + ["up", "-d"]):
+                    if self._run_cmd(job, command, target) != 0:
+                        success = False
+                        break
+        with self._lock:
+            job["status"] = "succeeded" if success else "failed"
+            job["finished_at"] = int(time.time())
+        audit("project.clone", rel, "succeeded" if success else "failed")
         refresh_caches_soon()
 
 
@@ -1115,26 +1375,29 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
 </script>
 <style>
   :root{--bg:#f4f6f8;--card:#fff;--border:#e1e7ee;--text:#17233b;--muted:#8a94a6;
-        --input:#fbfcfd;--btn:#17233b;--btn-hover:#24334f}
+        --input:#fbfcfd;--btn:#17233b;--btn-hover:#24334f;
+        --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","Helvetica Neue",system-ui,"Segoe UI",sans-serif;
+        --font-display:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","Helvetica Neue",system-ui,"Segoe UI",sans-serif}
   [data-theme="dark"]{--bg:#0b0f14;--card:#10161f;--border:#1e2936;--text:#e8eef4;
         --muted:#7d8b9a;--input:#0e141c;--btn:#2f81f7;--btn-hover:#1f6feb}
   *{box-sizing:border-box}
   body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);
-       color:var(--text);font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif}
+       color:var(--text);font-family:var(--font-sans);
+       -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
   .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:34px;
         width:min(360px,92vw);box-shadow:0 8px 30px rgba(23,35,59,.06)}
   .brand{display:flex;align-items:center;gap:11px;margin-bottom:22px}
   .logo{width:36px;height:36px;border-radius:10px;background:#17233b;color:#fff;
-        display:grid;place-items:center;font-weight:700;font-size:17px;position:relative}
+        display:grid;place-items:center;font-family:var(--font-display);font-weight:700;font-size:17px;position:relative}
   .logo::after{content:"";position:absolute;right:4px;bottom:4px;width:9px;height:9px;
         border-radius:3px;background:#5bc8d8}
-  h1{font-size:18px;margin:0;line-height:1.15}
+  h1{font-family:var(--font-display);font-size:18px;margin:0;line-height:1.15;letter-spacing:-.015em}
   .brand p{color:var(--muted);font-size:12.5px;margin:2px 0 0}
   label{display:block;font-size:13px;color:var(--muted);margin-bottom:6px;font-weight:600}
-  input{width:100%;background:var(--input);border:1px solid var(--border);border-radius:10px;
+  input{width:100%;font-family:inherit;background:var(--input);border:1px solid var(--border);border-radius:10px;
         color:var(--text);padding:11px 13px;font-size:15px}
   input:focus{outline:2px solid #bcd3f5;border-color:#3b82f6}
-  button{width:100%;margin-top:16px;background:var(--btn);border:0;border-radius:10px;
+  button{width:100%;margin-top:16px;font-family:inherit;background:var(--btn);border:0;border-radius:10px;
          color:#fff;padding:12px;font-size:15px;font-weight:600;cursor:pointer}
   button:hover{background:var(--btn-hover)}
   .error{background:#fdecec;border:1px solid #f5c6c6;color:#b42318;border-radius:10px;
@@ -1168,80 +1431,89 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
         --border2:#e4e9ef;--text:#17233b;--muted:#8a94a6;--muted2:#5b6b7f;
         --navy:#17233b;--blue:#3b82f6;--cyan:#5bc8d8;--green:#1d9d4e;
         --green-bg:#e4f6e9;--amber:#d97706;--amber-bg:#fdf0dc;--red:#dc2626;
-        --red-bg:#fdecec;--orange:#f59e0b;--hover:#f0f3f7;--active:#eef2f7;
+        --red-bg:#fdecec;--red-border:#f5bcbc;--red-btn:#dc2626;--orange:#f59e0b;--hover:#f0f3f7;--active:#eef2f7;
         --chip:#eef1f5;--strip:#f2f6fb;--track:#edf0f4;--line:#edf0f4;
-        --input-border:#dde3ea;--tick-off:#e2f2e6;--info-bg:#e8f1fd}
+        --input-border:#dde3ea;--tick-off:#e2f2e6;--info-bg:#e8f1fd;
+        --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","Helvetica Neue",system-ui,"Segoe UI",sans-serif;
+        --font-display:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","Helvetica Neue",system-ui,"Segoe UI",sans-serif}
   [data-theme="dark"]{--bg:#0b0f14;--main:#0b0f14;--side:#0e141c;--card:#10161f;
         --border:#1e2936;--border2:#1e2936;--text:#e8eef4;--muted:#7d8b9a;
         --muted2:#a7b4c2;--navy:#2f81f7;--green:#3fb950;--green-bg:#12351c;
-        --amber:#e3a008;--amber-bg:#3a2f10;--red:#ff7b72;--red-bg:#3d1d1d;
+        --amber:#e3a008;--amber-bg:#3a2f10;--red:#ff7b72;--red-bg:#3d1d1d;--red-border:#6e2c2c;--red-btn:#da3633;
         --hover:#161e29;--active:#1a2330;--chip:#1a2330;--strip:#121a24;
         --track:#1a2330;--line:#1c2634;--input-border:#26303d;--tick-off:#17301f;
         --info-bg:#12283f}
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--text);
-       font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14px}
+       font-family:var(--font-sans);font-size:14px;
+       -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
   a{color:inherit;text-decoration:none}
   button{font-family:inherit;background:var(--card);border:1px solid var(--input-border);color:var(--text);
          border-radius:9px;padding:7px 13px;font-size:13px;font-weight:600;cursor:pointer}
   button:hover{border-color:var(--muted);background:var(--hover)}
   button.primary{background:var(--navy);border-color:var(--navy);color:#fff}
   button.primary:hover{filter:brightness(1.12)}
-  button.danger:hover{border-color:var(--red);color:var(--red);background:var(--red-bg)}
+  button.danger{background:var(--red-bg);border-color:var(--red-border);color:var(--red)}
+  button.danger:hover{background:var(--red-btn);border-color:var(--red-btn);color:#fff}
+  button.danger-solid{background:var(--red-btn);border-color:var(--red-btn);color:#fff}
+  button.danger-solid:hover{filter:brightness(1.08);background:var(--red-btn);border-color:var(--red-btn);color:#fff}
   button:disabled{opacity:.5;cursor:default}
-  input,select{font-family:inherit;background:var(--card);border:1px solid var(--input-border);border-radius:9px;
+  input,select,textarea{font-family:inherit;background:var(--card);border:1px solid var(--input-border);border-radius:9px;
         color:var(--text);padding:8px 12px;font-size:13.5px}
-  input:focus,select:focus{outline:2px solid #bcd3f5;border-color:var(--blue)}
-  .layout{display:flex;min-height:100vh}
+  input:focus,select:focus,textarea:focus{outline:2px solid #bcd3f5;border-color:var(--blue)}
+  .layout{display:block;min-height:100vh}
   /* Sidebar */
-  aside{width:216px;flex:0 0 216px;background:var(--side);border-right:1px solid var(--border2);
-        padding:20px 14px 16px;display:flex;flex-direction:column;position:sticky;top:0;height:100vh;overflow-y:auto}
-  .brand{display:flex;align-items:center;gap:10px;padding-bottom:18px;border-bottom:1px solid var(--border2)}
-  .logo{width:32px;height:32px;flex:0 0 32px;border-radius:9px;background:var(--navy);color:#fff;
-        display:grid;place-items:center;font-weight:700;position:relative}
-  .logo::after{content:"";position:absolute;right:3px;bottom:3px;width:8px;height:8px;
-        border-radius:3px;background:var(--cyan)}
-  .brand strong{font-size:16px}
-  .nav-label{color:var(--muted);font-size:11px;font-weight:700;letter-spacing:.08em;
-        text-transform:uppercase;margin:20px 10px 7px}
+  aside{position:fixed;top:0;left:0;bottom:0;width:224px;background:var(--side);
+        border-right:1px solid var(--border2);padding:16px 12px 14px;
+        display:flex;flex-direction:column;overflow-y:auto;overflow-x:hidden;z-index:20}
+  .brand{display:flex;align-items:center;gap:10px;padding-bottom:14px;border-bottom:1px solid var(--border2);min-width:0}
+  .logo{width:30px;height:30px;flex:0 0 30px;border-radius:8px;background:var(--navy);color:#fff;
+        display:grid;place-items:center;font-family:var(--font-display);font-weight:700;font-size:15px;position:relative}
+  .logo::after{content:"";position:absolute;right:3px;bottom:3px;width:7px;height:7px;
+        border-radius:2.5px;background:var(--cyan)}
+  .brand strong{font-family:var(--font-display);font-size:15.5px;letter-spacing:-.015em;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .nav-label{color:var(--muted);font-size:10.5px;font-weight:700;letter-spacing:.08em;
+        text-transform:uppercase;margin:14px 10px 6px}
   nav{display:flex;flex-direction:column;gap:2px}
-  nav a{display:flex;align-items:center;gap:11px;color:var(--muted2);border-radius:9px;
-        padding:8px 10px;font-size:14px;line-height:1}
-  nav a svg{width:19px;height:19px;flex:0 0 19px;stroke:currentColor;fill:none;
+  nav a{display:flex;align-items:center;gap:10px;color:var(--muted2);border-radius:9px;
+        padding:7px 10px;font-size:13.5px;line-height:1.2;min-width:0}
+  nav a svg{width:18px;height:18px;flex:0 0 18px;stroke:currentColor;fill:none;
         stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
   nav a:hover{background:var(--hover);color:var(--text)}
   nav a.active{background:var(--active);color:var(--text);font-weight:600;
         box-shadow:inset 0 0 0 1px var(--border2)}
   nav a.active svg{stroke:var(--blue)}
-  .side-spacer{flex:1;min-height:18px}
-  .server-card{background:var(--card);border:1px solid var(--border);border-radius:14px;
-        padding:14px;margin-top:18px}
-  .server-head{display:flex;align-items:center;gap:8px}
-  .server-head strong{font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .server-head .badge{margin-left:auto}
-  .server-rows{display:grid;gap:7px;margin-top:12px;font-size:12.5px}
-  .server-rows .row{display:flex;gap:10px}
-  .server-rows .k{color:var(--muted)}
-  .server-rows .v{margin-left:auto;font-weight:600;text-align:right;word-break:break-all}
-  .idle-block{border-top:1px solid var(--line);margin-top:12px;padding-top:11px}
-  .idle-head{display:flex;font-size:12.5px}
-  .idle-head .k{color:var(--muted)}
-  .idle-head .v{margin-left:auto;font-weight:700}
-  .idle-bar{height:6px;background:var(--track);border-radius:3px;margin-top:8px;overflow:hidden}
+  .side-spacer{flex:1;min-height:12px}
+  .server-card{background:var(--card);border:1px solid var(--border);border-radius:12px;
+        padding:12px;margin-top:10px;min-width:0}
+  .server-head{display:flex;align-items:center;gap:7px;min-width:0}
+  .server-head strong{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .server-head .badge{margin-left:auto;flex-shrink:0}
+  .server-rows{display:grid;gap:5px;margin-top:9px;font-size:12px}
+  .server-rows .row{display:flex;align-items:baseline;gap:8px;min-width:0}
+  .server-rows .k{color:var(--muted);white-space:nowrap;flex-shrink:0}
+  .server-rows .v{margin-left:auto;font-weight:600;text-align:right;font-variant-numeric:tabular-nums;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .idle-block{border-top:1px solid var(--line);margin-top:9px;padding-top:9px}
+  .idle-head{display:flex;align-items:baseline;gap:8px;font-size:12px}
+  .idle-head .k{color:var(--muted);white-space:nowrap}
+  .idle-head .v{margin-left:auto;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .idle-bar{height:5px;background:var(--track);border-radius:3px;margin-top:6px;overflow:hidden}
   .idle-bar i{display:block;height:100%;border-radius:3px;background:var(--orange);transition:width .5s}
   .idle-bar i.ok{background:#22c55e}
-  .idle-note{color:var(--muted);font-size:11.5px;margin-top:7px;line-height:1.45}
-  .signout{width:100%;margin-top:10px;display:flex;align-items:center;justify-content:center;gap:8px}
-  .signout svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.6;
+  .idle-note{color:var(--muted);font-size:11px;margin-top:5px;line-height:1.35}
+  .signout{width:100%;margin-top:8px;padding:6px 12px;display:flex;align-items:center;justify-content:center;gap:7px}
+  .signout svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.6;
         stroke-linecap:round;stroke-linejoin:round}
   .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green)}
   .dot.amber{background:var(--orange)}
   /* Main */
-  main{flex:1;min-width:0;padding:22px 24px 40px;background:var(--main)}
-  .view{display:none;max-width:1180px;margin:0 auto}
+  main{margin-left:224px;min-width:0;min-height:100vh;padding:20px 24px 36px;background:var(--main)}
+  .view{display:none;max-width:1180px;width:100%;margin:0 auto}
   .view.active{display:block}
-  .page-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-  .page-head h2{font-size:15px;margin:0}
+  .page-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-height:36px}
+  .page-head h2{font-size:15px;font-weight:600;margin:0;letter-spacing:-.01em}
   .page-head .spacer{flex:1}
   .conn-status{display:inline-flex;align-items:center;gap:8px;font-size:12.5px;
         color:var(--muted);white-space:nowrap}
@@ -1249,71 +1521,104 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .conn-status.fresh .dot{animation:conn-pulse 2.4s ease-in-out infinite}
   @keyframes conn-pulse{0%,100%{box-shadow:0 0 0 0 rgba(34,197,94,.35)}
         50%{box-shadow:0 0 0 4px rgba(34,197,94,0)}}
-  @media (prefers-reduced-motion:reduce){.conn-status.fresh .dot{animation:none}}
+  @media (prefers-reduced-motion:reduce){.conn-status.fresh .dot,.skeleton{animation:none}}
   .conn-state{color:var(--text);font-weight:600}
   .conn-sep{width:1px;height:14px;background:var(--border);flex:0 0 1px}
   .conn-time{font-variant-numeric:tabular-nums;color:var(--muted2);font-weight:600}
-  .hero-title{font-size:24px;font-weight:700;letter-spacing:-.01em;margin:22px 0 4px}
-  .hero-sub{color:var(--muted);font-size:13.5px;margin-bottom:18px}
+  .hero-title{font-family:var(--font-display);font-size:24px;font-weight:700;letter-spacing:-.02em;margin:20px 0 4px}
+  .hero-sub{color:var(--muted);font-size:13.5px;margin-bottom:18px;line-height:1.45}
   .grid{display:grid;gap:14px}
-  .grid-2-1{grid-template-columns:2fr 1fr}
-  .grid-3{grid-template-columns:repeat(3,1fr)}
-  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px}
-  .card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-  .card-head strong{font-size:14.5px}
+  .grid-2-1{grid-template-columns:minmax(0,2fr) minmax(0,1fr)}
+  .grid-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px 18px;
+        display:flex;flex-direction:column;min-width:0}
+  .card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:26px}
+  .card-head strong{font-size:14.5px;font-weight:600;letter-spacing:-.01em}
   .card-head .spacer{flex:1}
-  .chip{background:var(--chip);color:var(--muted2);border-radius:6px;padding:3px 8px;font-size:12px}
-  .badge{border-radius:6px;padding:2px 8px;font-size:11px;font-weight:700;letter-spacing:.02em}
+  .card-spacer{flex:1;min-height:10px}
+  .card-actions{padding-top:12px}
+  .chip{background:var(--chip);color:var(--muted2);border-radius:6px;padding:3px 8px;
+        font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .badge{border-radius:6px;padding:2px 8px;font-size:11px;font-weight:700;letter-spacing:.02em;
+         white-space:nowrap}
   .badge.good{background:var(--green-bg);color:var(--green)}
   .badge.warn{background:var(--amber-bg);color:var(--amber)}
   .badge.bad{background:var(--red-bg);color:var(--red)}
   .badge.neutral{background:var(--chip);color:var(--muted2)}
   .muted{color:var(--muted)} .small{font-size:12.5px}
-  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
+  .mono{font-family:inherit;font-size:12.5px;font-variant-numeric:tabular-nums;letter-spacing:-.005em}
+  .sw-dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:0 0 8px}
   /* Storage */
-  .segbar{display:flex;height:26px;border-radius:7px;overflow:hidden;background:var(--track);margin-top:8px}
+  .seg-meta{display:flex;align-items:baseline;justify-content:space-between;margin-top:12px;font-size:12.5px}
+  .seg-meta strong{font-weight:600;color:var(--text)}
+  .seg-meta span{color:var(--muted);font-variant-numeric:tabular-nums}
+  .segbar{display:flex;height:18px;border-radius:6px;overflow:hidden;background:var(--track);margin-top:7px}
   .segbar span{display:block;height:100%}
   .legend{display:flex;gap:22px;flex-wrap:wrap;margin-top:12px;font-size:12.5px}
   .legend .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}
   .legend .amt{color:var(--muted);margin-left:15px}
-  /* Memory chart */
-  .mem-nums{display:flex;gap:34px;margin:16px 0 6px}
-  .mem-nums .lab{color:var(--muted);font-size:12.5px}
-  .mem-nums .val{font-size:17px;font-weight:700;margin-left:15px}
-  canvas.chart{width:100%;height:92px;display:block}
+  /* Memory metrics */
+  .mem-nums{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:10px 0 4px}
+  .mem-metric{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .mem-metric .lab{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:12px}
+  .mem-metric .val{font-family:var(--font-display);font-size:20px;font-weight:700;
+        letter-spacing:-.02em;font-variant-numeric:tabular-nums;line-height:1.15;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .kv-compact{border-top:1px solid var(--line);padding-top:10px;display:grid;
+        grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 16px;font-size:12.5px}
+  .kv-compact .kv-cell{display:flex;flex-direction:column;gap:1px;min-width:0}
+  .kv-compact .k{color:var(--muted);font-size:11.5px}
+  .kv-compact .v{font-weight:600;color:var(--text);font-variant-numeric:tabular-nums;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  canvas.chart{width:100%;max-width:100%;height:92px;display:block}
   .chart-axis{display:flex;color:var(--muted);font-size:11px}
   .chart-axis .spacer{flex:1}
-  /* CPU ticks */
-  .cpu-row{display:flex;align-items:center;gap:16px;margin:14px 0}
-  .cpu-big{font-size:36px;font-weight:700;letter-spacing:-.02em}
-  .ticks{display:flex;gap:3px;flex:1}
-  .ticks i{flex:1;height:30px;border-radius:2px;background:var(--tick-off)}
+  /* Unified Row 2 hero metric row */
+  .metric-row{display:flex;align-items:center;gap:12px;min-height:42px;margin:10px 0 4px;min-width:0}
+  .cpu-big{font-family:var(--font-display);font-size:30px;font-weight:700;letter-spacing:-.025em;
+        line-height:1;font-variant-numeric:tabular-nums;flex-shrink:0}
+  .ticks{display:flex;gap:2.5px;flex:1;min-width:0}
+  .ticks i{flex:1;height:24px;border-radius:2px;background:var(--tick-off)}
   .ticks i.on{background:#22c55e}
   .ticks i.on.hot{background:var(--orange)}
-  .kv{border-top:1px solid var(--line);padding-top:11px;display:grid;gap:8px;font-size:13px}
-  .kv .row{display:flex;gap:12px}
-  .kv .k{color:var(--muted)} .kv .v{margin-left:auto;font-weight:600;text-align:right}
+  .net-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;width:100%;min-width:0}
+  .net-item{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .net-item .lab{display:inline-flex;align-items:center;gap:5px;color:var(--muted);
+        font-size:11.5px;font-weight:600}
+  .net-item .val{font-family:var(--font-display);font-size:16.5px;font-weight:700;
+        letter-spacing:-.015em;font-variant-numeric:tabular-nums;line-height:1.15;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .kv{border-top:1px solid var(--line);padding-top:10px;display:grid;gap:6px;font-size:12.5px}
+  .kv .row{display:flex;align-items:baseline;gap:10px;min-width:0}
+  .kv .k{color:var(--muted);white-space:nowrap;flex-shrink:0}
+  .kv .v{margin-left:auto;font-weight:600;text-align:right;font-variant-numeric:tabular-nums;
+        min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   /* Container list */
-  .clist{display:grid;gap:11px;margin-top:15px}
+  .clist{display:grid;gap:11px;margin-top:14px}
   .crow{display:flex;align-items:center;gap:10px;min-width:0}
   .cicon{width:32px;height:32px;flex:0 0 32px;border-radius:8px;display:grid;
          place-items:center;font-weight:700;font-size:12px}
   .crow .meta{min-width:0;flex:1}
   .crow .meta strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .crow .meta .sub{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .state{font-size:12.5px;font-weight:600}
+  .crow .meta .sub{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;
+        text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+  .state{font-size:12.5px;font-weight:600;white-space:nowrap}
   .state.healthy,.state.running{color:var(--green)}
   .state.unhealthy,.state.exited,.state.dead{color:var(--red)}
   .state.starting,.state.created,.state.paused{color:var(--amber)}
   /* Projects summary */
-  .plist{display:grid;gap:0;margin-top:6px}
-  .prow{display:flex;align-items:center;gap:11px;padding:12px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .plist{display:grid;gap:0;margin-top:8px}
+  .prow{display:flex;flex-direction:column;gap:8px;padding:12px 0;border-bottom:1px solid var(--line)}
+  .prow:first-child{padding-top:4px}
   .prow:last-child{border-bottom:0;padding-bottom:2px}
-  .prow .meta{min-width:150px;flex:1}
-  .prow .meta strong{display:block}
-  .prow .meta .sub{color:var(--muted);font-size:12px}
-  .prow .svc{display:flex;gap:5px;flex-wrap:wrap}
-  .prow .last{color:var(--muted);font-size:12px;flex-basis:100%;padding-left:43px}
+  .prow-top{display:flex;align-items:center;gap:11px;min-width:0}
+  .prow-top .meta{min-width:0;flex:1}
+  .prow-top .meta strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .prow-top .meta .sub{display:block;color:var(--muted);font-size:12px;white-space:nowrap;
+        overflow:hidden;text-overflow:ellipsis}
+  .prow-sub{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-left:43px}
+  .prow-sub .svc{display:flex;gap:5px;flex-wrap:wrap}
+  .prow-sub .last{color:var(--muted);font-size:12px;margin-left:auto;font-variant-numeric:tabular-nums}
   /* Tables / full lists */
   .toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:18px 0 14px}
   .toolbar .spacer{flex:1}
@@ -1324,7 +1629,39 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .full-row .meta{min-width:170px;flex:1}
   .full-row .meta strong{display:block}
   .full-row .meta .sub{color:var(--muted);font-size:12.5px}
-  .stat-cols{display:flex;gap:20px;font-size:13px;color:var(--muted2)}
+  .container-row{display:flex;flex-direction:column;gap:14px;padding:16px 18px;border-bottom:1px solid var(--line)}
+  .container-row:last-child{border-bottom:0}
+  .container-top{display:flex;align-items:center;gap:12px;min-width:0}
+  .container-top .meta{min-width:0;flex:1}
+  .container-name-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+  .container-name-line strong{font-size:14.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .container-top .meta .sub{display:block;color:var(--muted);font-size:12.5px;margin-top:2px;
+        white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .container-top .actions{flex-shrink:0;justify-content:flex-end}
+  .container-metrics{display:grid;grid-template-columns:minmax(78px,.55fr) minmax(200px,1.45fr) minmax(135px,.9fr) minmax(150px,1.15fr);
+        gap:12px 18px;padding:10px 14px;margin-left:44px;background:var(--strip);
+        border:1px solid var(--line);border-radius:10px}
+  .cm-cell{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .cm-cell .k{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+  .cm-cell .v{font-size:13px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums;
+        line-height:1.35;word-break:break-word}
+  .container-charts{padding-left:44px}
+  .container-charts .mini-charts{display:grid;grid-template-columns:repeat(2,minmax(0,240px));gap:18px}
+  .container-charts .mini-chart{width:auto}
+  .project-row{display:grid;grid-template-columns:32px minmax(0,1.15fr) minmax(0,1.25fr) auto;
+        gap:14px;align-items:center;padding:15px 18px;border-bottom:1px solid var(--line)}
+  .project-row:last-child{border-bottom:0}
+  .project-row .meta{min-width:0}
+  .project-name-line{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+  .project-row .meta strong,.project-row .meta .sub{display:block;white-space:nowrap;
+        overflow:hidden;text-overflow:ellipsis}
+  .project-row .meta .sub{color:var(--muted);font-size:12.5px;margin-top:2px}
+  .tag-chip{background:var(--chip);color:var(--muted2);border-radius:5px;padding:1px 6px;
+        font-size:10.5px;font-weight:600;letter-spacing:.02em;white-space:nowrap}
+  .project-row .pinfo{display:flex;flex-direction:column;gap:5px;min-width:0}
+  .project-row .svc{display:flex;gap:5px;flex-wrap:wrap}
+  .project-row .actions{justify-content:flex-end}
+  .stat-cols{display:flex;gap:20px;font-size:13px;color:var(--muted2);font-variant-numeric:tabular-nums}
   .stat-cols strong{color:var(--text)}
   .actions{display:flex;gap:7px;flex-wrap:wrap}
   .empty{color:var(--muted);padding:26px 18px;text-align:center;background:var(--card);
@@ -1333,20 +1670,21 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
         border-radius:12px;padding:14px 16px;margin-bottom:14px}
   /* Deployments */
   .timeline{display:grid;gap:0}
-  .trow{display:flex;gap:12px;padding:13px 18px;border-bottom:1px solid var(--line);align-items:flex-start;flex-wrap:wrap}
+  .trow{display:flex;gap:14px;padding:13px 18px;border-bottom:1px solid var(--line);align-items:center;flex-wrap:wrap}
   .trow:last-child{border-bottom:0}
-  .trow .when{color:var(--muted);font-size:12.5px;min-width:150px}
+  .trow .when{color:var(--muted);font-size:12.5px;min-width:140px;font-variant-numeric:tabular-nums}
   .trow .what{flex:1;min-width:200px}
+  .trow .badge{margin-left:auto}
   .running-banner{background:var(--info-bg);border:1px solid var(--blue);color:var(--blue);border-radius:12px;
         padding:13px 16px;margin-bottom:14px;font-size:13.5px}
   /* Logs */
   .log-term{background:#10161f;color:#d6e2ee;border-radius:14px;padding:16px;
-        font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;
-        line-height:1.55;white-space:pre-wrap;word-break:break-word;
+        font-family:var(--font-sans);font-size:12.5px;font-variant-numeric:tabular-nums;
+        line-height:1.6;white-space:pre-wrap;word-break:break-word;
         height:min(62vh,640px);overflow:auto}
   .toggle{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--muted2);cursor:pointer}
   /* Settings */
-  .settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px}
+  .settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:18px;align-items:stretch}
   /* Modal + toast */
   .modal-backdrop{position:fixed;inset:0;background:rgba(23,35,59,.45);display:none;
         align-items:center;justify-content:center;padding:20px;z-index:30}
@@ -1356,74 +1694,71 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .modal-head{display:flex;align-items:center;gap:12px;padding:16px 20px;border-bottom:1px solid var(--line)}
   .modal-head strong{font-size:15px}
   .modal pre{margin:0;padding:18px 20px;overflow:auto;background:#10161f;color:#d6e2ee;
-        font-family:ui-monospace,Menlo,monospace;font-size:12.5px;line-height:1.55;
+        font-family:var(--font-sans);font-size:12.5px;font-variant-numeric:tabular-nums;line-height:1.6;
         white-space:pre-wrap;word-break:break-word;min-height:200px}
   #toast{position:fixed;bottom:20px;right:20px;background:#17233b;color:#fff;
         border-radius:11px;padding:12px 16px;display:none;max-width:min(440px,90vw);z-index:40;
         box-shadow:0 10px 30px rgba(23,35,59,.25);font-size:13.5px}
   #toast.error{background:#b42318}
-  .skeleton{border-radius:14px;background:linear-gradient(100deg,var(--track) 40%,var(--hover) 50%,var(--track) 60%);
-        background-size:200% 100%;animation:shimmer 1.2s infinite;min-height:120px}
-  @keyframes shimmer{to{background-position:-200% 0}}
-  .theme-toggle{display:flex;gap:4px;margin-top:12px;background:var(--chip);border-radius:10px;padding:3px}
+  .skeleton{border-radius:14px;background:var(--track);animation:skel-pulse 1.5s ease-in-out infinite;min-height:120px}
+  @keyframes skel-pulse{0%,100%{opacity:1}50%{opacity:.52}}
+  .theme-toggle{display:flex;gap:4px;margin-top:10px;background:var(--chip);border-radius:10px;padding:3px}
   .theme-toggle button{flex:1;padding:6px 0;font-size:12.5px;border:0;background:transparent;
         display:flex;align-items:center;justify-content:center;gap:6px}
   .theme-toggle button svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.6;
         stroke-linecap:round;stroke-linejoin:round}
   .theme-toggle button.on{background:var(--card);box-shadow:0 1px 4px rgba(23,35,59,.10)}
   .theme-toggle button.on{font-weight:700;color:var(--text)}
-  .detail-rows{margin-top:12px}
+  .detail-rows{margin-top:0}
   /* Time-series charts (v2.1) */
   .range-switch{display:inline-flex;background:var(--chip);border-radius:9px;padding:3px;gap:2px}
   .range-switch button{border:0;background:transparent;padding:5px 12px;border-radius:7px;
         font-size:12.5px;color:var(--muted2)}
   .range-switch button.on{background:var(--card);color:var(--text);font-weight:700;
         box-shadow:0 1px 4px rgba(23,35,59,.10)}
-  .chart-wrap{position:relative;margin-top:10px}
-  canvas.ts{width:100%;height:118px;display:block;cursor:crosshair}
+  .chart-wrap{position:relative;margin-top:6px;min-width:0}
+  canvas.ts{width:100%;max-width:100%;height:100px;display:block;cursor:crosshair}
+  canvas.ts.compact{height:92px}
   canvas.ts.mini{height:54px}
-  .chart-cap{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin-top:7px}
+  .chart-cap{display:flex;gap:10px;flex-wrap:wrap;color:var(--muted);font-size:12px;
+        margin-top:6px;font-variant-numeric:tabular-nums}
   .chart-cap strong{color:var(--text);font-weight:600}
   .chart-cap .peak{color:var(--amber);font-weight:700}
-  .chart-legend{display:flex;gap:16px;font-size:12px;color:var(--muted2);margin-top:8px}
+  .chart-legend{display:flex;gap:14px;font-size:12px;color:var(--muted2);margin-top:6px}
   .chart-legend .sw{display:inline-block;width:14px;height:3px;border-radius:2px;
         vertical-align:middle;margin-right:6px}
   #chart-tip{position:fixed;pointer-events:none;background:#17233b;color:#fff;border-radius:8px;
-        padding:6px 10px;font-size:12px;display:none;z-index:50;white-space:nowrap;
-        box-shadow:0 6px 20px rgba(23,35,59,.28)}
+        padding:6px 10px;font-size:12px;font-variant-numeric:tabular-nums;display:none;z-index:50;
+        white-space:nowrap;box-shadow:0 6px 20px rgba(23,35,59,.28)}
   [data-theme="dark"] #chart-tip{background:#e8eef4;color:#17233b}
   .mini-charts{display:flex;gap:18px;flex-wrap:wrap}
-  .mini-chart{width:190px}
-  .mini-chart .cap{color:var(--muted);font-size:11.5px;margin-top:4px}
+  .mini-chart{width:190px;max-width:100%}
+  .mini-chart .cap{color:var(--muted);font-size:11.5px;margin-top:4px;font-variant-numeric:tabular-nums}
   .mini-chart .cap strong{color:var(--text)}
-  /* Balanced dashboard grid (v2.3): dense 12-column packing */
-  .dash-grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;
-        grid-auto-flow:dense;align-items:start}
+  /* Balanced dashboard grid (v2.3.1): aligned 12-column rows, zero horizontal overflow */
+  .dash-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:14px;align-items:stretch}
   .dash-grid .card{min-width:0}
   .span-storage{grid-column:span 7}
   .span-memory{grid-column:span 5}
   .span-third{grid-column:span 4}
   .span-half{grid-column:span 6}
-  /* Storage breakdown rows with mini bars */
-  .breakdown{display:grid;gap:9px;margin-top:16px}
-  .brow{display:grid;grid-template-columns:150px 1fr 86px;gap:12px;align-items:center;font-size:12.5px}
-  .brow .blab{display:flex;align-items:center;gap:7px;min-width:0;color:var(--muted2)}
-  .brow .blab .sw{width:10px;height:10px;border-radius:2px;flex:0 0 10px}
-  .brow .blab span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .brow .bbar{height:7px;background:var(--track);border-radius:4px;overflow:hidden}
-  .brow .bbar i{display:block;height:100%;border-radius:4px}
-  .brow .bamt{text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
-  .brow .bamt .pct{color:var(--muted);font-weight:500}
-  .vol-list{border-top:1px solid var(--line);margin-top:15px;padding-top:12px}
-  .vol-list h4{margin:0 0 9px;font-size:12px;color:var(--muted);font-weight:700;
-        letter-spacing:.06em;text-transform:uppercase}
-  .vol-row{display:flex;gap:12px;font-size:12.5px;padding:4px 0}
-  .vol-row .vn{font-family:ui-monospace,Menlo,monospace;white-space:nowrap;
-        overflow:hidden;text-overflow:ellipsis;min-width:0}
-  .vol-row .vs{margin-left:auto;font-weight:600;font-variant-numeric:tabular-nums}
-  .card-foot{border-top:1px solid var(--line);margin-top:14px;padding-top:11px;
-        display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
-  .card-foot strong{color:var(--text)}
+  /* Compact 2-column Storage breakdown */
+  .breakdown-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 20px;margin-top:14px}
+  .bitem{display:flex;align-items:center;gap:8px;font-size:12.5px;min-width:0}
+  .bitem .sw{width:9px;height:9px;border-radius:2.5px;flex:0 0 9px}
+  .bitem .blab{color:var(--muted2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+  .bitem .bamt{font-weight:600;color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap}
+  .bitem .bpct{color:var(--muted);font-weight:500;font-variant-numeric:tabular-nums;
+        white-space:nowrap;min-width:36px;text-align:right}
+  .vol-strip{border-top:1px solid var(--line);padding-top:10px}
+  .vol-strip-head{font-size:11px;color:var(--muted);font-weight:700;letter-spacing:.06em;
+        text-transform:uppercase;margin-bottom:6px}
+  .vol-pills{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+  .vol-pill{background:var(--strip);border:1px solid var(--line);border-radius:8px;
+        padding:6px 9px;display:flex;align-items:baseline;gap:8px;font-size:12px;min-width:0}
+  .vol-pill .vn{font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;
+        text-overflow:ellipsis;min-width:0;flex:1}
+  .vol-pill .vs{font-weight:600;color:var(--muted2);font-variant-numeric:tabular-nums;white-space:nowrap}
   /* Confirmation modal (v2.3) */
   .confirm-backdrop{position:fixed;inset:0;background:rgba(23,35,59,.5);display:none;
         align-items:center;justify-content:center;padding:20px;z-index:60}
@@ -1435,37 +1770,81 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .confirm .target{font-weight:700}
   .confirm p{color:var(--muted2);font-size:13.5px;line-height:1.55;margin:8px 0}
   .confirm .cmd{background:var(--strip);border:1px solid var(--line);border-radius:10px;
-        padding:11px 13px;font-family:ui-monospace,Menlo,monospace;font-size:12.5px;
-        word-break:break-all;margin:12px 0}
+        padding:11px 13px;font-family:inherit;font-size:13px;font-weight:500;
+        font-variant-numeric:tabular-nums;word-break:break-word;margin:12px 0}
   .confirm .warn{background:var(--amber-bg);color:var(--amber);border-radius:10px;
         padding:10px 13px;font-size:13px;line-height:1.5;margin:12px 0}
   .confirm .btns{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
   .confirm .btns button{min-height:40px;padding:9px 18px}
-  button.confirm-danger{background:var(--red);border-color:var(--red);color:#fff}
-  button.confirm-danger:hover{filter:brightness(1.08);background:var(--red);color:#fff}
-  @media(max-width:1024px){
-    .span-storage,.span-memory{grid-column:span 6}
-    .span-third{grid-column:span 6}
-    .grid-3{grid-template-columns:1fr 1fr}.grid-2-1{grid-template-columns:1fr}
+  button.confirm-danger{background:var(--red-btn);border-color:var(--red-btn);color:#fff}
+  button.confirm-danger:hover{filter:brightness(1.08);background:var(--red-btn);color:#fff}
+  /* Project create & compose editor modal (v2.4) */
+  .sheet-backdrop{position:fixed;inset:0;background:rgba(23,35,59,.5);display:none;
+        align-items:center;justify-content:center;padding:20px;z-index:55}
+  .sheet-backdrop.open{display:flex}
+  .sheet{background:var(--card);color:var(--text);border:1px solid var(--border);
+        border-radius:16px;width:min(680px,100%);max-height:88vh;display:flex;
+        flex-direction:column;overflow:hidden;box-shadow:0 18px 50px rgba(23,35,59,.26)}
+  .sheet-head{display:flex;align-items:center;gap:12px;padding:16px 20px;border-bottom:1px solid var(--line)}
+  .sheet-head strong{font-size:15.5px;font-weight:600}
+  .sheet-head .sub{color:var(--muted);font-size:12.5px;margin-top:2px;font-variant-numeric:tabular-nums}
+  .sheet-body{padding:18px 20px;overflow-y:auto;display:flex;flex-direction:column;gap:14px}
+  .sheet-foot{display:flex;align-items:center;gap:10px;justify-content:flex-end;
+        padding:14px 20px;border-top:1px solid var(--line);background:var(--side);flex-wrap:wrap}
+  .sheet-tabs{display:inline-flex;background:var(--chip);border-radius:10px;padding:3px;gap:3px;align-self:flex-start}
+  .sheet-tabs button{border:0;background:transparent;padding:6px 14px;border-radius:7px;
+        font-size:13px;color:var(--muted2);font-weight:600}
+  .sheet-tabs button.on{background:var(--card);color:var(--text);box-shadow:0 1px 4px rgba(23,35,59,.10)}
+  .field-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .field{display:flex;flex-direction:column;gap:5px;min-width:0}
+  .field label{font-size:12.5px;font-weight:600;color:var(--muted2)}
+  .field .hint{font-size:11.5px;color:var(--muted);line-height:1.45;font-variant-numeric:tabular-nums}
+  textarea.editor{width:100%;min-height:230px;resize:vertical;line-height:1.55;
+        font-size:13px;font-variant-numeric:tabular-nums;background:var(--strip);
+        tab-size:2;white-space:pre;overflow-wrap:normal;overflow-x:auto}
+  textarea.editor.env-input{min-height:92px}
+  details.env-box{border:1px solid var(--line);border-radius:10px;padding:10px 13px;background:var(--side)}
+  details.env-box summary{cursor:pointer;font-size:12.5px;font-weight:600;color:var(--muted2);
+        list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px}
+  details.env-box summary::-webkit-details-marker{display:none}
+  details.env-box .env-inner{display:flex;flex-direction:column;gap:8px;margin-top:10px}
+  .sheet-error{background:var(--red-bg);border:1px solid var(--red-border);color:var(--red);
+        border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.45;display:none}
+  .sheet-error.open{display:block}
+  .sheet-note{background:var(--strip);border:1px solid var(--line);border-radius:10px;
+        padding:10px 12px;font-size:12.5px;color:var(--muted2);line-height:1.5}
+  @media(max-width:1180px){
+    .container-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .project-row{grid-template-columns:32px minmax(0,1fr) auto}
+    .project-row .pinfo{grid-column:2 / -1}
+    .project-row .actions{grid-column:2 / -1;justify-content:flex-start}
   }
-  @media(max-width:768px){
-    /* Bottom navigation: sidebar becomes a fixed tab bar */
-    .layout{flex-direction:column}
+  @media(max-width:1024px){
+    /* Tablet & narrow desktop: switch to fixed bottom nav so main has full width */
     aside{position:fixed;left:0;right:0;bottom:0;top:auto;width:100%;height:auto;
-          flex:none;padding:6px 6px calc(6px + env(safe-area-inset-bottom));
+          padding:6px 8px calc(6px + env(safe-area-inset-bottom));
           border-right:0;border-top:1px solid var(--border2);z-index:45;
           background:var(--side);overflow:visible}
     .brand,.nav-label,.server-card,.theme-toggle,.signout-form,.side-spacer{display:none}
-    nav{flex-direction:row;gap:2px}
-    nav a{flex:1;flex-direction:column;gap:3px;padding:7px 2px;font-size:10.5px;
+    nav{flex-direction:row;gap:4px}
+    nav a{flex:1;flex-direction:column;gap:3px;padding:7px 4px;font-size:11px;
           min-height:52px;justify-content:center;border-radius:10px;text-align:center}
-    nav a svg{width:21px;height:21px;flex:0 0 21px}
-    main{padding:16px 14px calc(92px + env(safe-area-inset-bottom))}
-    .hero-title{font-size:20px;margin-top:16px}
-    .hero-sub{font-size:13px}
+    nav a svg{width:20px;height:20px;flex:0 0 20px}
+    main{margin-left:0;padding:18px 18px calc(88px + env(safe-area-inset-bottom))}
+    .span-storage,.span-memory{grid-column:span 6}
+    .vol-pills{grid-template-columns:1fr}
+    .grid-3{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-2-1{grid-template-columns:1fr}
+  }
+  @media(max-width:860px){
     .span-storage,.span-memory,.span-third,.span-half{grid-column:span 12}
+    .vol-pills{grid-template-columns:repeat(3,minmax(0,1fr))}
+  }
+  @media(max-width:768px){
+    main{padding:16px 14px calc(88px + env(safe-area-inset-bottom))}
+    .hero-title{font-size:20px;margin-top:14px}
+    .hero-sub{font-size:13px}
     .grid-3,.settings-grid{grid-template-columns:1fr}
-    .card{padding:16px}
+    .card{padding:15px}
     button{min-height:44px;padding:10px 15px}
     input,select{min-height:44px;font-size:16px}
     .range-switch button{min-height:36px}
@@ -1475,41 +1854,59 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
     .toolbar select{flex:1;min-width:0}
     .full-row{flex-direction:column;align-items:stretch;gap:9px;padding:14px 16px}
     .full-row .meta{min-width:0}
+    .container-row,.project-row{padding:14px 16px}
+    .container-top{flex-wrap:wrap}
+    .container-top .actions{width:100%}
+    .container-metrics{margin-left:0;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;padding:10px 12px}
+    .container-charts{padding-left:0}
+    .container-charts .mini-charts{grid-template-columns:1fr;gap:12px}
+    .project-row{grid-template-columns:32px minmax(0,1fr);gap:10px}
+    .project-row .pinfo,.project-row .actions{grid-column:1 / -1}
     .stat-cols{flex-wrap:wrap;gap:8px 16px}
     .actions{display:flex;gap:8px}
     .actions button{flex:1}
-    .prow .last{padding-left:0}
-    .prow button.primary{flex:1}
+    .prow-sub{padding-left:0}
+    .prow-sub .last{margin-left:0;flex-basis:100%}
     .mini-charts{flex-direction:column;gap:12px}
     .mini-chart{width:100%}
-    canvas.ts{height:110px}
-    canvas.ts.mini{height:64px}
+    canvas.ts{height:98px}
+    canvas.ts.mini{height:60px}
     .log-term{white-space:pre;word-break:normal;overflow:auto;height:56vh;font-size:12px}
-    .trow{flex-direction:column;gap:4px}
+    .trow{flex-direction:column;align-items:flex-start;gap:4px}
     .trow .when{min-width:0}
+    .trow .badge{margin-left:0}
     .modal-backdrop{padding:0;align-items:flex-end}
     .modal{width:100%;max-height:92vh;border-radius:16px 16px 0 0}
     .confirm-backdrop{padding:0;align-items:flex-end}
     .confirm{width:100%;border-radius:16px 16px 0 0;
           padding:20px 18px calc(18px + env(safe-area-inset-bottom))}
     .confirm .btns button{flex:1;min-height:48px}
+    .sheet-backdrop{padding:0;align-items:flex-end}
+    .sheet{width:100%;max-height:92vh;border-radius:16px 16px 0 0}
+    .sheet-foot{padding:12px 16px calc(12px + env(safe-area-inset-bottom))}
+    .sheet-foot button{flex:1;min-height:44px}
+    .field-row{grid-template-columns:1fr}
     #toast{left:14px;right:14px;bottom:calc(84px + env(safe-area-inset-bottom));max-width:none}
     .conn-status{font-size:12px}
-    .mem-nums{gap:22px}
-    .cpu-big{font-size:30px}
+    .mem-nums{gap:12px}
+    .cpu-big{font-size:28px}
+    .vol-pills{grid-template-columns:1fr}
+  }
+  @media(max-width:520px){
+    .breakdown-grid{grid-template-columns:1fr}
+    .kv-compact{grid-template-columns:1fr}
   }
   @media(max-width:480px){
     main{padding-left:12px;padding-right:12px}
     .page-head{gap:8px}
     .page-head h2{font-size:14px}
     .conn-sep{display:none}
-    .brow{grid-template-columns:112px 1fr 76px;gap:9px;font-size:12px}
     .legend{gap:12px}
     .kv .row{flex-wrap:wrap}
     nav a{font-size:10px}
     .hero-title{font-size:19px}
   }
-  html,body{overflow-x:hidden}
+  html,body{overflow-x:clip}
 </style></head><body>
 <div class="layout">
 <aside>
@@ -1578,6 +1975,19 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
     </div>
   </div>
 </div>
+<div class="sheet-backdrop" id="sheet-backdrop">
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <div class="sheet-head">
+      <div style="min-width:0;flex:1">
+        <strong id="sheet-title"></strong>
+        <div class="sub" id="sheet-sub"></div>
+      </div>
+      <button id="sheet-close" type="button">Close</button>
+    </div>
+    <div class="sheet-body" id="sheet-body"></div>
+    <div class="sheet-foot" id="sheet-foot"></div>
+  </div>
+</div>
 <div id="toast"></div>
 <div id="chart-tip"></div>
 <script>
@@ -1639,6 +2049,17 @@ async function api(path){
 }
 async function post(path){
   const r=await fetchWithTimeout(path,{method:"POST",headers:{"X-CSRF-Token":CSRF}},40000);
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(data.error||("HTTP "+r.status));
+  return data;
+}
+async function postJson(path,payload){
+  const r=await fetchWithTimeout(path,{
+    method:"POST",
+    headers:{"X-CSRF-Token":CSRF,"Content-Type":"application/json"},
+    body:JSON.stringify(payload||{})
+  },40000);
+  if(r.status===401){location.href="/";throw new Error("Session expired");}
   const data=await r.json().catch(()=>({}));
   if(!r.ok) throw new Error(data.error||("HTTP "+r.status));
   return data;
@@ -1743,7 +2164,8 @@ function drawChart(id,seriesList,fmt){
   ctx.strokeStyle=dark?"#1c2634":"#edf0f4"; ctx.lineWidth=1;
   [0.25,0.55,0.85].forEach(f=>{ctx.beginPath();ctx.moveTo(0,h*f);ctx.lineTo(w,h*f);ctx.stroke();});
   if(all.length<2){
-    ctx.fillStyle=dark?"#7d8b9a":"#8a94a6"; ctx.font="12px system-ui";
+    ctx.fillStyle=dark?"#7d8b9a":"#8a94a6";
+    ctx.font='12px -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif';
     ctx.fillText("Collecting data…",padL+4,h/2);
     return;
   }
@@ -1755,14 +2177,12 @@ function drawChart(id,seriesList,fmt){
   chartRegistry[id].scale={t0:t0,t1:t1,vmax:vmax};
   seriesList.forEach(s=>{
     if(s.points.length<2) return;
-    // gradient area fill
-    const grad=ctx.createLinearGradient(0,padT,0,h);
-    grad.addColorStop(0,s.color+"45"); grad.addColorStop(1,s.color+"05");
+    // flat tinted area fill
     ctx.beginPath();
     s.points.forEach((p,i)=>{ const x=X(p[0]),y=Y(p[1]); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
     ctx.lineTo(X(s.points[s.points.length-1][0]),h-padB);
     ctx.lineTo(X(s.points[0][0]),h-padB); ctx.closePath();
-    ctx.fillStyle=grad; ctx.fill();
+    ctx.fillStyle=s.color+(dark?"1c":"14"); ctx.fill();
     // line
     ctx.beginPath();
     s.points.forEach((p,i)=>{ const x=X(p[0]),y=Y(p[1]); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
@@ -1837,7 +2257,8 @@ function renderDashboard(){
   let storageCard="";
   if(st){
     const total=st.disk_total, used=st.disk_used, free=Math.max(0,total-used);
-    let segments, breakdown, volList="";
+    const usedPct=total?(100*used/total).toFixed(1):"0";
+    let segments, breakdown, volStrip="";
     if(st.docker){
       const images=st.docker.images, volumes=st.docker.volumes;
       const other=Math.max(0,used-images-volumes-st.docker.containers_rw-st.docker.build_cache);
@@ -1847,66 +2268,59 @@ function renderDashboard(){
         {label:"Volumes ("+(st.docker.volumes_count||0)+")",bytes:volumes,color:"#a78bfa"},
         {label:"Container layers ("+(st.docker.containers_count||0)+")",bytes:st.docker.containers_rw||0,color:"#f59e0b"},
         {label:"Build cache ("+(st.docker.build_cache_count||0)+")",bytes:st.docker.build_cache||0,color:"#f472b6"},
-        {label:"Free",bytes:free,color:"#c9d4e0"}];
-      segments=parts.map(p=>'<span style="width:'+(100*p.bytes/total).toFixed(2)+'%;background:'+p.color+'"></span>').join("");
-      breakdown=parts.map(p=>'<div class="brow"><span class="blab"><span class="sw" style="background:'+
-        p.color+'"></span><span>'+esc(p.label)+'</span></span>'+
-        '<span class="bbar"><i style="width:'+Math.min(100,100*p.bytes/Math.max(used,1)).toFixed(1)+
-        '%;background:'+p.color+'"></i></span>'+
-        '<span class="bamt">'+fmtGB(p.bytes)+' <span class="pct">'+
-        (total?(100*p.bytes/total).toFixed(1):"0")+'%</span></span></div>').join("");
-      const largest=(st.docker.largest_volumes||[]).filter(v=>v.size>0);
+        {label:"Free space",bytes:free,color:"#c9d4e0"}];
+      segments=parts.map(p=>'<span style="width:'+(total?100*p.bytes/total:0).toFixed(2)+'%;background:'+p.color+'"></span>').join("");
+      breakdown=parts.map(p=>'<div class="bitem"><span class="sw" style="background:'+p.color+'"></span>'+
+        '<span class="blab" title="'+esc(p.label)+'">'+esc(p.label)+'</span>'+
+        '<span class="bamt">'+fmtGB(p.bytes)+'</span>'+
+        '<span class="bpct">'+(total?(100*p.bytes/total).toFixed(1):"0")+'%</span></div>').join("");
+      const largest=(st.docker.largest_volumes||[]).filter(v=>v.size>0).slice(0,3);
       if(largest.length)
-        volList='<div class="vol-list"><h4>Largest volumes</h4>'+
-          largest.map(v=>'<div class="vol-row"><span class="vn">'+esc(v.name)+
-            '</span><span class="vs">'+fmtBytes(v.size)+"</span></div>").join("")+"</div>";
+        volStrip='<div class="card-spacer"></div><div class="vol-strip"><div class="vol-strip-head">Largest volumes</div>'+
+          '<div class="vol-pills">'+largest.map(v=>'<div class="vol-pill"><span class="vn" title="'+esc(v.name)+'">'+
+          esc(v.name)+'</span><span class="vs">'+fmtBytes(v.size)+'</span></div>').join("")+'</div></div>';
     }else{
       const parts=[
         {label:"Used",bytes:used,color:"#3b82f6"},
-        {label:"Free",bytes:free,color:"#c9d4e0"}];
-      segments=parts.map(p=>'<span style="width:'+(100*p.bytes/total).toFixed(2)+'%;background:'+p.color+'"></span>').join("");
-      breakdown=parts.map(p=>'<div class="brow"><span class="blab"><span class="sw" style="background:'+
-        p.color+'"></span><span>'+esc(p.label)+'</span></span>'+
-        '<span class="bbar"><i style="width:'+Math.min(100,100*p.bytes/Math.max(used,1)).toFixed(1)+
-        '%;background:'+p.color+'"></i></span>'+
-        '<span class="bamt">'+fmtGB(p.bytes)+' <span class="pct">'+
-        (total?(100*p.bytes/total).toFixed(1):"0")+'%</span></span></div>').join("")+
-        '<div class="muted small">Docker breakdown unavailable</div>';
+        {label:"Free space",bytes:free,color:"#c9d4e0"}];
+      segments=parts.map(p=>'<span style="width:'+(total?100*p.bytes/total:0).toFixed(2)+'%;background:'+p.color+'"></span>').join("");
+      breakdown=parts.map(p=>'<div class="bitem"><span class="sw" style="background:'+p.color+'"></span>'+
+        '<span class="blab">'+esc(p.label)+'</span>'+
+        '<span class="bamt">'+fmtGB(p.bytes)+'</span>'+
+        '<span class="bpct">'+(total?(100*p.bytes/total).toFixed(1):"0")+'%</span></div>').join("")+
+        '<div class="muted small" style="grid-column:1 / -1">Docker breakdown unavailable</div>';
     }
     storageCard='<div class="card span-storage"><div class="card-head"><strong>Storage &amp; Volumes</strong>'+
-      '<span class="spacer"></span><span class="chip">'+fmtGB(used)+" / "+fmtGB(total)+' Used</span>'+
-      '<span class="chip">'+fmtGB(free)+' Free</span></div>'+
-      '<div style="font-weight:600;margin-top:16px">Boot volume</div>'+
+      '<span class="spacer"></span><span class="chip">'+fmtGB(used)+' / '+fmtGB(total)+'</span>'+
+      '<span class="chip">'+fmtGB(free)+' free</span></div>'+
+      '<div class="seg-meta"><strong>Boot volume</strong><span>'+usedPct+'% used</span></div>'+
       '<div class="segbar">'+segments+'</div>'+
-      '<div class="breakdown">'+breakdown+"</div>"+volList+
-      '<div class="card-foot"><span>Total <strong>'+fmtGB(total)+'</strong></span>'+
-      '<span>Used <strong>'+fmtGB(used)+'</strong></span>'+
-      '<span>Free <strong>'+fmtGB(free)+'</strong></span>'+
-      '<span>Usage <strong>'+(total?(100*used/total).toFixed(1):"0")+'%</strong></span></div>'+
+      '<div class="breakdown-grid">'+breakdown+'</div>'+volStrip+
       '</div>';
   }
 
   if(!storageCard)
     storageCard='<div class="card span-storage"><div class="card-head"><strong>Storage &amp; Volumes</strong></div>'+
-      '<div class="skeleton" style="margin-top:16px;min-height:150px"></div></div>';
+      '<div class="skeleton" style="margin-top:14px;min-height:150px"></div></div>';
   const memBadge=cur.mem_pct<20?'<span class="badge warn">LOW USE</span>':
                  cur.mem_pct<75?'<span class="badge good">MODERATE</span>':
                  '<span class="badge bad">HIGH</span>';
   const memoryCard='<div class="card span-memory"><div class="card-head"><strong>Memory &amp; Swap</strong>'+
     '<span class="spacer"></span>'+memBadge+"</div>"+
-    '<div class="mem-nums"><span><span style="color:#f59e0b">●</span> <span class="lab">RAM Used</span><br>'+
-    '<span class="val">'+fmtBytes(cur.mem_used)+"</span></span>"+
-    '<span><span style="color:#fbbf24">●</span> <span class="lab">Swap Used</span><br>'+
-    '<span class="val">'+fmtBytes(cur.swap_used)+"</span></span></div>"+
-    '<div class="chart-wrap"><canvas class="ts" id="chart-memory"></canvas></div>'+
+    '<div class="mem-nums"><div class="mem-metric"><span class="lab"><span class="sw-dot" style="background:#f59e0b"></span>RAM Used</span>'+
+    '<span class="val">'+fmtBytes(cur.mem_used)+'</span></div>'+
+    '<div class="mem-metric"><span class="lab"><span class="sw-dot" style="background:#fbbf24"></span>Swap Used</span>'+
+    '<span class="val">'+fmtBytes(cur.swap_used)+'</span></div></div>'+
+    '<div class="chart-wrap"><canvas class="ts compact" id="chart-memory"></canvas></div>'+
     chartCaption(hostSeries("memory"),v=>v.toFixed(1)+"%")+
     '<div class="chart-legend"><span><span class="sw" style="background:#f59e0b"></span>RAM %</span>'+
     '<span><span class="sw" style="background:#fbbf24"></span>Swap %</span></div>'+
-    '<div class="kv detail-rows">'+
-    '<div class="row"><span class="k">Used</span><span class="v">'+fmtBytes(cur.mem_used)+" of "+fmtBytes(cur.mem_total)+" ("+cur.mem_pct+"%)</span></div>"+
-    '<div class="row"><span class="k">Available</span><span class="v">'+fmtBytes(cur.mem_available||0)+"</span></div>"+
-    '<div class="row"><span class="k">Cached / buffers</span><span class="v">'+fmtBytes(cur.mem_cached||0)+" / "+fmtBytes(cur.mem_buffers||0)+"</span></div>"+
-    '<div class="row"><span class="k">Swap</span><span class="v">'+fmtBytes(cur.swap_used)+" of "+fmtBytes(cur.swap_total)+"</span></div>"+
+    '<div class="card-spacer"></div>'+
+    '<div class="kv-compact">'+
+    '<div class="kv-cell"><span class="k">Used / Total</span><span class="v">'+fmtBytes(cur.mem_used)+' / '+fmtBytes(cur.mem_total)+' ('+cur.mem_pct+'%)</span></div>'+
+    '<div class="kv-cell"><span class="k">Available</span><span class="v">'+fmtBytes(cur.mem_available||0)+'</span></div>'+
+    '<div class="kv-cell"><span class="k">Cached / Buffers</span><span class="v">'+fmtBytes(cur.mem_cached||0)+' / '+fmtBytes(cur.mem_buffers||0)+'</span></div>'+
+    '<div class="kv-cell"><span class="k">Swap</span><span class="v">'+fmtBytes(cur.swap_used)+' / '+fmtBytes(cur.swap_total)+'</span></div>'+
     "</div></div>";
 
   const cpuBadge=cur.cpu_pct<70?'<span class="badge good">GOOD</span>':
@@ -1918,22 +2332,19 @@ function renderDashboard(){
     ticks+='<i class="'+(i<ticksOn?("on"+(cur.cpu_pct>=85?" hot":"")):"")+'"></i>';
   const cpuCard='<div class="card span-third"><div class="card-head"><strong>CPU Health</strong>'+
     '<span class="spacer"></span>'+cpuBadge+"</div>"+
-    '<div class="cpu-row"><span class="cpu-big">'+Math.round(cur.cpu_pct)+'%</span>'+
+    '<div class="metric-row"><span class="cpu-big">'+Math.round(cur.cpu_pct)+'%</span>'+
     '<span class="ticks">'+ticks+"</span></div>"+
     '<div class="chart-wrap"><canvas class="ts" id="chart-cpu"></canvas></div>'+
     chartCaption(hostSeries("cpu"),v=>v.toFixed(1)+"%")+
     '<div class="chart-legend"><span><span class="sw" style="background:#3b82f6"></span>CPU %</span>'+
     '<span><span class="sw" style="background:#a78bfa"></span>Load 1m</span></div>'+
-    '<div class="kv">'+
+    '<div class="card-spacer"></div>'+
+    '<div class="kv detail-rows">'+
     '<div class="row"><span class="k">Load average</span><span class="v">'+cur.load.join(" · ")+"</span></div>"+
     '<div class="row"><span class="k">Cores</span><span class="v">'+cur.cpu_count+" vCPU "+esc(cur.arch||"")+"</span></div>"+
     ((cur.cpu_per_core&&cur.cpu_per_core.length)
       ? '<div class="row"><span class="k">Per core</span><span class="v">'+
         cur.cpu_per_core.map((v,i)=>"c"+i+" "+v+"%").join(" · ")+"</span></div>" : "")+
-    '<div class="row"><span class="k">Network</span><span class="v">↓ '+fmtBytes(cur.net_rx_bps)+"/s · ↑ "+
-      fmtBytes(cur.net_tx_bps)+"/s</span></div>"+
-    '<div class="row"><span class="k">Transferred</span><span class="v">↓ '+fmtBytes(cur.net_rx_total||0)+
-      " · ↑ "+fmtBytes(cur.net_tx_total||0)+"</span></div>"+
     '<div class="row"><span class="k">Uptime</span><span class="v">'+fmtUptime(cur.uptime_seconds)+"</span></div>"+
     "</div></div>";
 
@@ -1953,9 +2364,11 @@ function renderDashboard(){
     running+" RUNNING · "+healthy+' HEALTHY</span></div>'+
     (cache.containers&&cache.containers.error
       ? '<div class="error-box" style="margin-top:14px">'+esc(cache.containers.error)+"</div>"
-      : containers.length?'<div class="clist">'+contRows+"</div>"+
-        '<div style="margin-top:14px"><button data-goto="containers">View all containers</button></div>'
-      : '<div class="muted" style="margin-top:14px">No containers found.</div>')+"</div>";
+      : containers.length?'<div class="clist">'+contRows+"</div>"
+      : '<div class="muted" style="margin-top:14px">No containers found.</div>')+
+    '<div class="card-spacer"></div>'+
+    (containers.length?'<div class="card-actions"><button data-goto="containers">View all containers</button></div>':"")+
+    "</div>";
 
   const projRows=projects.slice(0,3).map(p=>{
     const services=containers.filter(c=>c.compose_project===p.name);
@@ -1965,56 +2378,64 @@ function renderDashboard(){
           esc(c.compose_service||c.name)+"</span>").join("")
       : '<span class="muted small">No containers</span>';
     const last=p.last_deployment
-      ? "Last deployment: "+esc(p.last_deployment.action.replace("project.",""))+" "+
+      ? "Last: "+esc(p.last_deployment.action.replace("project.",""))+" "+
         esc(p.last_deployment.result)+", "+esc(fmtWhen(p.last_deployment.timestamp))
       : "Never deployed from panel";
     const initials=p.name==="databases"?"db":serviceIcon(p.name,"").t.toLowerCase();
-    return '<div class="prow"><span class="cicon" style="background:#e8f1fd;color:#2563eb">'+
+    return '<div class="prow"><div class="prow-top"><span class="cicon" style="background:#e8f1fd;color:#2563eb">'+
       esc(initials)+'</span><span class="meta"><strong>'+esc(p.name)+"</strong>"+
       '<span class="sub mono">~/srv/'+esc(p.relative_path)+"</span></span>"+
-      '<span class="svc">'+badges+"</span>"+
       '<button class="primary" data-project-action="redeploy" data-key="'+esc(p.key)+
-      '" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Redeploy</button>'+
-      '<span class="last">'+last+"</span></div>";
+      '" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Redeploy</button></div>'+
+      '<div class="prow-sub"><span class="svc">'+badges+'</span><span class="last">'+last+"</span></div></div>";
   }).join("");
   const projectsCard='<div class="card span-half"><div class="card-head"><strong>Projects</strong>'+
     '<span class="spacer"></span><span class="chip">'+projects.length+' project(s)</span></div>'+
     (projects.length?'<div class="plist">'+projRows+"</div>"
       : '<div class="muted" style="margin-top:14px">No Compose projects found under ~/srv yet.</div>')+
-    '<div style="margin-top:14px"><button data-goto="projects">View projects</button></div></div>';
+    '<div class="card-spacer"></div>'+
+    '<div class="card-actions"><button data-goto="projects">View projects</button></div></div>';
 
+  const netPeakDown=seriesStats(hostSeries("net_down"));
+  const netPeakUp=seriesStats(hostSeries("net_up"));
+  const netTotal=(cur.net_rx_total||0)+(cur.net_tx_total||0);
   const netCard='<div class="card span-third"><div class="card-head"><strong>Network</strong>'+
-    '<span class="spacer"></span><span class="chip">↓ '+fmtBytes(cur.net_rx_bps)+"/s · ↑ "+
-    fmtBytes(cur.net_tx_bps)+"/s</span></div>"+
+    '<span class="spacer"></span><span class="chip">Total '+fmtBytes(netTotal)+'</span></div>'+
+    '<div class="metric-row"><div class="net-pair">'+
+    '<div class="net-item"><span class="lab"><span class="sw-dot" style="background:#22c55e"></span>Down</span>'+
+    '<span class="val">'+fmtBytes(cur.net_rx_bps)+'/s</span></div>'+
+    '<div class="net-item"><span class="lab"><span class="sw-dot" style="background:#5bc8d8"></span>Up</span>'+
+    '<span class="val">'+fmtBytes(cur.net_tx_bps)+'/s</span></div>'+
+    '</div></div>'+
     '<div class="chart-wrap"><canvas class="ts" id="chart-network"></canvas></div>'+
     chartCaption(hostSeries("net_down"),v=>fmtBytes(v)+"/s")+
     '<div class="chart-legend"><span><span class="sw" style="background:#22c55e"></span>Download</span>'+
     '<span><span class="sw" style="background:#5bc8d8"></span>Upload</span></div>'+
+    '<div class="card-spacer"></div>'+
     '<div class="kv detail-rows">'+
-    '<div class="row"><span class="k">Transferred</span><span class="v">↓ '+fmtBytes(cur.net_rx_total||0)+
-      " · ↑ "+fmtBytes(cur.net_tx_total||0)+"</span></div>"+
+    '<div class="row"><span class="k">Downloaded</span><span class="v">'+fmtBytes(cur.net_rx_total||0)+'</span></div>'+
+    '<div class="row"><span class="k">Uploaded</span><span class="v">'+fmtBytes(cur.net_tx_total||0)+'</span></div>'+
     '<div class="row"><span class="k">Peak download</span><span class="v">'+
-      esc((()=>{const s=seriesStats(hostSeries("net_down"));
-        return s?fmtBytes(s.peak)+"/s · "+fmtClock(s.peakTime):"-";})())+"</span></div>"+
+      esc(netPeakDown?fmtBytes(netPeakDown.peak)+"/s · "+fmtClock(netPeakDown.peakTime):"-")+'</span></div>'+
+    '<div class="row"><span class="k">Peak upload</span><span class="v">'+
+      esc(netPeakUp?fmtBytes(netPeakUp.peak)+"/s · "+fmtClock(netPeakUp.peakTime):"-")+'</span></div>'+
     "</div></div>";
+  const mountLabel=(cur.disk_mountpoint||"/")+(cur.disk_filesystem?" ("+cur.disk_filesystem+")":"");
   const diskCard='<div class="card span-third"><div class="card-head"><strong>Disk Usage</strong>'+
     '<span class="spacer"></span><span class="chip">'+fmtGB(cur.disk_used)+" / "+
     fmtGB(cur.disk_total)+"</span></div>"+
-    '<div class="cpu-row"><span class="cpu-big">'+cur.disk_pct+'%</span>'+
+    '<div class="metric-row"><span class="cpu-big">'+cur.disk_pct+'%</span>'+
     '<span class="muted small">'+fmtGB(cur.disk_free||0)+" free</span></div>"+
     '<div class="chart-wrap"><canvas class="ts" id="chart-disk"></canvas></div>'+
     chartCaption(hostSeries("disk"),v=>v.toFixed(1)+"%")+
     '<div class="chart-legend"><span><span class="sw" style="background:#a78bfa"></span>Disk %</span></div>'+
+    '<div class="card-spacer"></div>'+
     '<div class="kv detail-rows">'+
-    '<div class="row"><span class="k">Mount</span><span class="v mono">'+
-      esc(cur.disk_mountpoint||"/")+"</span></div>"+
+    '<div class="row"><span class="k">Mount</span><span class="v mono">'+esc(mountLabel)+"</span></div>"+
     (cur.disk_device?'<div class="row"><span class="k">Device</span><span class="v mono">'+
       esc(cur.disk_device)+"</span></div>":"")+
-    (cur.disk_filesystem?'<div class="row"><span class="k">Filesystem</span><span class="v">'+
-      esc(cur.disk_filesystem)+"</span></div>":"")+
-    '<div class="row"><span class="k">Used</span><span class="v">'+fmtGB(cur.disk_used)+
-      " of "+fmtGB(cur.disk_total)+"</span></div>"+
-    '<div class="row"><span class="k">Free</span><span class="v">'+fmtGB(cur.disk_free||0)+"</span></div>"+
+    '<div class="row"><span class="k">Used / Free</span><span class="v">'+fmtGB(cur.disk_used)+
+      " / "+fmtGB(cur.disk_free||0)+"</span></div>"+
     (cur.inode_total?'<div class="row"><span class="k">Inodes</span><span class="v">'+
       Number(cur.inode_used||0).toLocaleString()+" / "+
       Number(cur.inode_total).toLocaleString()+" ("+(cur.inode_pct||0)+"%)</span></div>":"")+
@@ -2082,7 +2503,7 @@ function containerButtons(c){
     '<button data-logs="'+esc(c.id)+'" data-name="'+esc(c.name)+'">Logs</button>'+
     (running
       ? '<button data-container-action="restart" data-id="'+esc(c.id)+'" data-name="'+esc(c.name)+'">Restart</button>'+
-        '<button class="danger" data-container-action="stop" data-id="'+esc(c.id)+'" data-name="'+esc(c.name)+'">Stop</button>'
+        '<button class="danger-solid" data-container-action="stop" data-id="'+esc(c.id)+'" data-name="'+esc(c.name)+'">Stop</button>'
       : '<button class="primary" data-container-action="start" data-id="'+esc(c.id)+'" data-name="'+esc(c.name)+'">Start</button>')+
     "</span>";
 }
@@ -2105,21 +2526,24 @@ function renderContainers(){
       const ram=c.stats?fmtBytes(c.stats.mem_used)+
         (c.stats.mem_limit?" / "+fmtBytes(c.stats.mem_limit)+" ("+c.stats.mem_pct+"%)":""):"-";
       const created=c.created?fmtWhen(c.created*1000):"-";
-      return '<div class="full-row"><span class="cicon" style="background:'+icon.bg+";color:"+icon.fg+'">'+
-        esc(icon.t)+'</span><span class="meta"><strong>'+esc(c.name)+"</strong>"+
-        '<span class="sub mono">'+esc(c.image)+"</span></span>"+
-        stateBadge(c)+
-        '<span class="stat-cols"><span>CPU <strong>'+cpu+"</strong></span>"+
-        "<span>RAM <strong>"+ram+"</strong></span>"+
-        "<span>Created <strong>"+esc(created)+"</strong></span></span>"+
-        '<span class="mono muted">'+esc(c.ports.join(", ")||"-")+"</span>"+
-        containerButtons(c)+
-        '<span class="mini-charts" style="flex-basis:100%">'+
+      return '<div class="container-row"><div class="container-top">'+
+        '<span class="cicon" style="background:'+icon.bg+";color:"+icon.fg+'">'+esc(icon.t)+'</span>'+
+        '<span class="meta"><span class="container-name-line"><strong>'+esc(c.name)+'</strong>'+
+        stateBadge(c)+'</span>'+
+        '<span class="sub mono">'+esc(c.image)+'</span></span>'+
+        containerButtons(c)+'</div>'+
+        '<div class="container-metrics">'+
+        '<div class="cm-cell"><span class="k">CPU</span><span class="v">'+cpu+'</span></div>'+
+        '<div class="cm-cell"><span class="k">RAM</span><span class="v">'+ram+'</span></div>'+
+        '<div class="cm-cell"><span class="k">Created</span><span class="v">'+esc(created)+'</span></div>'+
+        '<div class="cm-cell"><span class="k">Ports</span><span class="v">'+esc(c.ports.join(", ")||"-")+'</span></div>'+
+        '</div>'+
+        '<div class="container-charts"><span class="mini-charts">'+
         '<span class="mini-chart"><canvas class="ts mini" id="ccpu-'+esc(c.name)+'"></canvas>'+
         '<span class="cap">CPU peak <strong data-peak="cpu" data-name="'+esc(c.name)+'">-</strong></span></span>'+
         '<span class="mini-chart"><canvas class="ts mini" id="cram-'+esc(c.name)+'"></canvas>'+
         '<span class="cap">RAM peak <strong data-peak="ram" data-name="'+esc(c.name)+'">-</strong></span></span>'+
-        "</span></div>";
+        '</span></div></div>';
     }).join("")+"</div>";
   el.innerHTML=pageHead("Containers")+
     '<div class="hero-title">Containers</div>'+
@@ -2181,11 +2605,15 @@ function renderProjects(){
           esc(p.last_deployment.result)+" · "+esc(fmtWhen(p.last_deployment.timestamp))+"</span>"
         : '<span class="small muted">Never deployed from panel</span>';
       const initials=p.name==="databases"?"db":serviceIcon(p.name,"").t.toLowerCase();
-      return '<div class="full-row"><span class="cicon" style="background:#e8f1fd;color:#2563eb">'+
-        esc(initials)+'</span><span class="meta"><strong>'+esc(p.name)+"</strong>"+
+      const tags=(p.is_git?'<span class="tag-chip">Git</span>':"")+
+                 (p.has_env?'<span class="tag-chip">.env</span>':"");
+      return '<div class="project-row"><span class="cicon" style="background:#e8f1fd;color:#2563eb">'+
+        esc(initials)+'</span><span class="meta"><span class="project-name-line"><strong>'+esc(p.name)+"</strong>"+tags+"</span>"+
         '<span class="sub mono">~/srv/'+esc(p.relative_path)+"/"+esc(p.compose_file)+"</span></span>"+
-        "<span>"+badges+"</span>"+last+
+        '<span class="pinfo"><span class="svc">'+badges+"</span>"+last+"</span>"+
         '<span class="actions">'+
+        '<button data-project-edit="'+esc(p.key)+'">Edit</button>'+
+        (p.is_git?'<button data-project-action="git-deploy" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Git Pull &amp; Deploy</button>':"")+
         '<button class="primary" data-project-action="redeploy" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Redeploy</button>'+
         '<button data-project-action="up" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Up</button>'+
         '<button class="danger" data-project-action="down" data-key="'+esc(p.key)+'" data-name="'+esc(p.name)+'" data-path="'+esc(p.relative_path)+'">Down</button>'+
@@ -2194,11 +2622,246 @@ function renderProjects(){
   el.innerHTML=pageHead("Projects")+
     '<div class="hero-title">Compose Projects</div>'+
     '<div class="hero-sub">Discovered under ~/srv. Compose files stay the source of truth; '+
-    'redeploy runs exactly <span class="mono">docker compose pull &amp;&amp; docker compose up -d</span>.</div>'+
+    'create, edit, clone from Git, or run <span class="mono">docker compose pull &amp;&amp; docker compose up -d</span>.</div>'+
     '<div class="toolbar"><span class="muted small">'+projects.length+' project(s)</span>'+
-    '<span class="spacer"></span><button data-refresh>Refresh</button></div>'+body;
+    '<span class="spacer"></span><button data-refresh>Refresh</button>'+
+    '<button class="primary" data-project-new>New project</button></div>'+body;
   markUpdated();
 }
+
+/* ---------------- Project Create & Edit Modals ---------------- */
+const STARTER_COMPOSE = [
+  "services:",
+  "  app:",
+  "    image: nginx:alpine",
+  "    restart: unless-stopped",
+  "    ports:",
+  '      - "127.0.0.1:8081:80"',
+  ""
+].join("\\n");
+let sheetState={mode:"",tab:"compose",key:"",busy:false};
+
+function closeSheet(){
+  if(sheetState.busy) return;
+  document.getElementById("sheet-backdrop").classList.remove("open");
+  sheetState={mode:"",tab:"compose",key:"",busy:false};
+}
+function showSheetError(msg){
+  const el=document.getElementById("sheet-error");
+  if(!el) return;
+  el.textContent=msg||"";
+  el.classList.toggle("open",Boolean(msg));
+}
+function bindTabIndent(textarea){
+  if(!textarea) return;
+  textarea.addEventListener("keydown",e=>{
+    if(e.key==="Tab"){
+      e.preventDefault();
+      const s=textarea.selectionStart, end=textarea.selectionEnd;
+      textarea.value=textarea.value.slice(0,s)+"  "+textarea.value.slice(end);
+      textarea.selectionStart=textarea.selectionEnd=s+2;
+    }
+  });
+}
+function suggestDirFromRepo(url){
+  const clean=(url||"").trim().replace(/\\/+$/,"").replace(/\\.git$/i,"");
+  const tail=clean.split(/[\\/:]/).pop()||"";
+  return tail.toLowerCase().replace(/[^a-z0-9._-]+/g,"-").replace(/^[-_.]+/,"");
+}
+function renderNewProjectSheet(){
+  const tab=sheetState.tab;
+  document.getElementById("sheet-title").textContent="New Compose Project";
+  document.getElementById("sheet-sub").textContent="Creates a real project folder under ~/srv that also works with manual CLI commands.";
+  const tabsHtml='<div class="sheet-tabs" role="tablist">'+
+    '<button type="button" data-sheet-tab="compose" class="'+(tab==="compose"?"on":"")+'">Compose file</button>'+
+    '<button type="button" data-sheet-tab="git" class="'+(tab==="git"?"on":"")+'">Git repository</button></div>'+
+    '<div class="sheet-error" id="sheet-error"></div>';
+  const body=document.getElementById("sheet-body");
+  const foot=document.getElementById("sheet-foot");
+  if(tab==="compose"){
+    body.innerHTML=tabsHtml+
+      '<div class="field-row">'+
+      '<div class="field"><label for="np-path">Directory under ~/srv</label>'+
+      '<input id="np-path" placeholder="e.g. n8n or apps/blog" autocomplete="off" spellcheck="false">'+
+      '<span class="hint" id="np-preview">Target: ~/srv/&lt;name&gt;/compose.yaml</span></div>'+
+      '<div class="field"><label for="np-file">Compose filename</label>'+
+      '<select id="np-file"><option value="compose.yaml">compose.yaml</option>'+
+      '<option value="compose.yml">compose.yml</option>'+
+      '<option value="docker-compose.yaml">docker-compose.yaml</option>'+
+      '<option value="docker-compose.yml">docker-compose.yml</option></select>'+
+      '<span class="hint">Validated with docker compose config before saving.</span></div></div>'+
+      '<div class="field"><label for="np-content">Compose YAML</label>'+
+      '<textarea id="np-content" class="editor" spellcheck="false"></textarea></div>'+
+      '<details class="env-box"><summary>Optional .env file (write-only, mode 600) <span class="muted small">Expand</span></summary>'+
+      '<div class="env-inner"><span class="hint">For security, .env contents are never displayed again after saving.</span>'+
+      '<textarea id="np-env" class="editor env-input" placeholder="KEY=value" spellcheck="false"></textarea></div></details>';
+    document.getElementById("np-content").value=STARTER_COMPOSE;
+    bindTabIndent(document.getElementById("np-content"));
+    const updatePreview=()=>{
+      const p=(document.getElementById("np-path").value||"").trim().replace(/^\\/+|\\/+$/g,"")||"<name>";
+      const f=document.getElementById("np-file").value;
+      document.getElementById("np-preview").textContent="Target: ~/srv/"+p+"/"+f;
+    };
+    document.getElementById("np-path").addEventListener("input",updatePreview);
+    document.getElementById("np-file").addEventListener("change",updatePreview);
+    foot.innerHTML='<button type="button" id="sheet-cancel">Cancel</button>'+
+      '<button type="button" id="np-create-only">Create</button>'+
+      '<button type="button" class="primary" id="np-create-deploy">Create &amp; Deploy</button>';
+    document.getElementById("sheet-cancel").addEventListener("click",closeSheet);
+    document.getElementById("np-create-only").addEventListener("click",()=>submitNewCompose(false));
+    document.getElementById("np-create-deploy").addEventListener("click",()=>submitNewCompose(true));
+    document.getElementById("np-path").focus();
+  }else{
+    body.innerHTML=tabsHtml+
+      '<div class="field"><label for="ng-url">Repository URL</label>'+
+      '<input id="ng-url" placeholder="https://github.com/org/repo.git or git@github.com:org/repo.git" autocomplete="off" spellcheck="false">'+
+      '<span class="hint">Uses host git credentials or SSH keys for private repositories.</span></div>'+
+      '<div class="field-row">'+
+      '<div class="field"><label for="ng-path">Directory under ~/srv</label>'+
+      '<input id="ng-path" placeholder="e.g. my-app" autocomplete="off" spellcheck="false">'+
+      '<span class="hint" id="ng-preview">Target: ~/srv/&lt;name&gt;</span></div>'+
+      '<div class="field"><label for="ng-branch">Branch (optional)</label>'+
+      '<input id="ng-branch" placeholder="default branch" autocomplete="off" spellcheck="false">'+
+      '<span class="hint">Leave blank to clone the repository default branch.</span></div></div>'+
+      '<details class="env-box"><summary>Optional .env file (write-only, mode 600) <span class="muted small">Expand</span></summary>'+
+      '<div class="env-inner"><span class="hint">Written into the cloned folder before docker compose runs. Never shown back.</span>'+
+      '<textarea id="ng-env" class="editor env-input" placeholder="KEY=value" spellcheck="false"></textarea></div></details>'+
+      '<div class="sheet-note">Clone &amp; Deploy runs <span class="mono">git clone</span> into ~/srv, then runs '+
+      '<span class="mono">docker compose pull &amp;&amp; docker compose up -d</span> if a Compose file is present.</div>';
+    let manualPath=false;
+    const urlEl=document.getElementById("ng-url"), pathEl=document.getElementById("ng-path");
+    const updatePreview=()=>{
+      const p=(pathEl.value||"").trim().replace(/^\\/+|\\/+$/g,"")||"<name>";
+      document.getElementById("ng-preview").textContent="Target: ~/srv/"+p;
+    };
+    pathEl.addEventListener("input",()=>{ manualPath=Boolean(pathEl.value.trim()); updatePreview(); });
+    urlEl.addEventListener("input",()=>{
+      if(!manualPath){ pathEl.value=suggestDirFromRepo(urlEl.value); updatePreview(); }
+    });
+    foot.innerHTML='<button type="button" id="sheet-cancel">Cancel</button>'+
+      '<button type="button" id="ng-clone-only">Clone only</button>'+
+      '<button type="button" class="primary" id="ng-clone-deploy">Clone &amp; Deploy</button>';
+    document.getElementById("sheet-cancel").addEventListener("click",closeSheet);
+    document.getElementById("ng-clone-only").addEventListener("click",()=>submitGitClone(false));
+    document.getElementById("ng-clone-deploy").addEventListener("click",()=>submitGitClone(true));
+    urlEl.focus();
+  }
+}
+function openNewProjectModal(tab){
+  sheetState={mode:"new",tab:tab||"compose",key:"",busy:false};
+  renderNewProjectSheet();
+  document.getElementById("sheet-backdrop").classList.add("open");
+}
+async function submitNewCompose(deploy){
+  if(sheetState.busy) return;
+  showSheetError("");
+  const path=(document.getElementById("np-path").value||"").trim();
+  const compose_file=document.getElementById("np-file").value;
+  const content=document.getElementById("np-content").value;
+  const env_content=(document.getElementById("np-env")||{}).value||"";
+  sheetState.busy=true;
+  document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=true);
+  try{
+    const res=await postJson("/api/projects/create",{path,compose_file,content,env_content,deploy});
+    sheetState.busy=false;
+    closeSheet();
+    if(res.job_id){
+      openModal((res.project&&res.project.name||path)+": deploy","Job started…");
+      pollJob(res.job_id);
+    }else{
+      toast("Created ~/srv/"+path+"/"+compose_file);
+      refreshActive();
+    }
+  }catch(error){
+    sheetState.busy=false;
+    document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=false);
+    showSheetError(error.message);
+  }
+}
+async function submitGitClone(deploy){
+  if(sheetState.busy) return;
+  showSheetError("");
+  const repo_url=(document.getElementById("ng-url").value||"").trim();
+  const path=(document.getElementById("ng-path").value||"").trim();
+  const branch=(document.getElementById("ng-branch").value||"").trim();
+  const env_content=(document.getElementById("ng-env")||{}).value||"";
+  sheetState.busy=true;
+  document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=true);
+  try{
+    const res=await postJson("/api/projects/clone",{path,repo_url,branch,env_content,deploy});
+    sheetState.busy=false;
+    closeSheet();
+    openModal(path+": "+(deploy?"clone & deploy":"git clone"),"Job started…");
+    pollJob(res.job_id);
+  }catch(error){
+    sheetState.busy=false;
+    document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=false);
+    showSheetError(error.message);
+  }
+}
+async function openEditProjectModal(key){
+  sheetState={mode:"edit",tab:"compose",key:key,busy:false};
+  document.getElementById("sheet-title").textContent="Edit Compose File";
+  document.getElementById("sheet-sub").textContent="Loading…";
+  document.getElementById("sheet-body").innerHTML='<div class="muted small">Loading compose file…</div>';
+  document.getElementById("sheet-foot").innerHTML='<button type="button" id="sheet-cancel">Cancel</button>';
+  document.getElementById("sheet-cancel").addEventListener("click",closeSheet);
+  document.getElementById("sheet-backdrop").classList.add("open");
+  try{
+    const data=await api("/api/projects/"+encodeURIComponent(key)+"/compose");
+    document.getElementById("sheet-title").textContent="Edit "+data.name;
+    document.getElementById("sheet-sub").textContent="~/srv/"+data.relative_path+"/"+data.compose_file;
+    document.getElementById("sheet-body").innerHTML=
+      '<div class="sheet-error" id="sheet-error"></div>'+
+      '<div class="field"><label for="ep-content">Compose YAML</label>'+
+      '<textarea id="ep-content" class="editor" spellcheck="false"></textarea>'+
+      '<span class="hint">Validated with docker compose config before overwriting the file.</span></div>'+
+      '<details class="env-box"><summary>Replace .env file (write-only) <span class="muted small">'+
+      (data.has_env?"Existing .env hidden":"Not present")+'</span></summary>'+
+      '<div class="env-inner"><span class="hint">Existing .env contents are never read or shown. Leave empty to keep current .env unchanged.</span>'+
+      '<textarea id="ep-env" class="editor env-input" placeholder="Leave empty to keep existing .env" spellcheck="false"></textarea></div></details>';
+    const ed=document.getElementById("ep-content");
+    ed.value=data.content||"";
+    bindTabIndent(ed);
+    document.getElementById("sheet-foot").innerHTML=
+      '<button type="button" id="sheet-cancel">Cancel</button>'+
+      '<button type="button" id="ep-save">Save</button>'+
+      '<button type="button" class="primary" id="ep-save-deploy">Save &amp; Redeploy</button>';
+    document.getElementById("sheet-cancel").addEventListener("click",closeSheet);
+    document.getElementById("ep-save").addEventListener("click",()=>submitEditCompose(key,data.name,false));
+    document.getElementById("ep-save-deploy").addEventListener("click",()=>submitEditCompose(key,data.name,true));
+  }catch(error){
+    document.getElementById("sheet-body").innerHTML='<div class="error-box">'+esc(error.message)+"</div>";
+  }
+}
+async function submitEditCompose(key,name,deploy){
+  if(sheetState.busy) return;
+  showSheetError("");
+  const content=document.getElementById("ep-content").value;
+  const env_content=(document.getElementById("ep-env")||{}).value||"";
+  sheetState.busy=true;
+  document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=true);
+  try{
+    const res=await postJson("/api/projects/"+encodeURIComponent(key)+"/compose",{content,env_content,deploy});
+    sheetState.busy=false;
+    closeSheet();
+    if(res.job_id){
+      openModal(name+": redeploy","Job started…");
+      pollJob(res.job_id);
+    }else{
+      toast(name+": compose file saved");
+      refreshActive();
+    }
+  }catch(error){
+    sheetState.busy=false;
+    document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=false);
+    showSheetError(error.message);
+  }
+}
+document.getElementById("sheet-close").addEventListener("click",closeSheet);
+document.getElementById("sheet-backdrop").addEventListener("click",event=>{
+  if(event.target.id==="sheet-backdrop") closeSheet();
+});
 
 /* ---------------- Deployments ---------------- */
 function actionLabel(action){
@@ -2309,7 +2972,7 @@ function renderSettings(){
     '<div class="hero-sub">Panel and server information. Values are read-only here; '+
     'change them in <span class="mono">/etc/oracle-panel.env</span> on the server.</div>'+
     '<div class="settings-grid">'+
-    '<div class="card"><div class="card-head"><strong>Panel</strong></div><div class="kv" style="border-top:0">'+
+    '<div class="card"><div class="card-head"><strong>Panel</strong></div><div class="kv" style="border-top:0;margin-top:8px">'+
       row("Version",esc(s.version))+
       row("Address",'<span class="mono">'+esc(location.host)+"</span>")+
       row("Bind",'<span class="mono">'+esc(s.bind)+":"+s.port+"</span>")+
@@ -2318,7 +2981,7 @@ function renderSettings(){
       row("Docker socket",'<span class="mono">'+esc(s.docker_socket)+"</span>")+
       row("Session length",s.session_ttl_hours+" hours")+
     "</div></div>"+
-    '<div class="card"><div class="card-head"><strong>Server</strong></div><div class="kv" style="border-top:0">'+
+    '<div class="card"><div class="card-head"><strong>Server</strong></div><div class="kv" style="border-top:0;margin-top:8px">'+
       row("Hostname",esc(s.hostname))+
       row("Operating system",esc(s.os))+
       row("Architecture",esc(s.arch))+
@@ -2327,17 +2990,20 @@ function renderSettings(){
       row("Uptime",fmtUptime(cur?cur.uptime_seconds:s.uptime_seconds))+
       row("Tailscale address",'<span class="mono">'+esc(location.hostname)+"</span>")+
     "</div></div></div>"+
-    '<div class="card" style="margin-top:14px"><div class="card-head"><strong>Appearance</strong></div>'+
-    '<p class="muted small" style="margin:12px 0 16px">Theme is stored in this browser and '+
+    '<div class="settings-grid" style="margin-top:14px">'+
+    '<div class="card"><div class="card-head"><strong>Appearance</strong></div>'+
+    '<p class="muted small" style="margin:10px 0 0;line-height:1.5">Theme is stored in this browser and '+
     'follows your system preference on first visit.</p>'+
-    '<span class="actions"><button data-theme-set="light">Light</button>'+
-    '<button data-theme-set="dark">Dark</button></span></div>'+
-    '<div class="card" style="margin-top:14px"><div class="card-head"><strong>Session</strong></div>'+
-    '<p class="muted small" style="margin:12px 0 16px">Signed in as admin. '+
+    '<div class="card-spacer"></div>'+
+    '<div class="card-actions"><span class="actions"><button data-theme-set="light">Light</button>'+
+    '<button data-theme-set="dark">Dark</button></span></div></div>'+
+    '<div class="card"><div class="card-head"><strong>Session</strong></div>'+
+    '<p class="muted small" style="margin:10px 0 0;line-height:1.5">Signed in as admin. '+
     'The panel is reachable only from your Tailscale network and every action is audit-logged.</p>'+
-    '<form method="post" action="/logout" style="margin:0">'+
+    '<div class="card-spacer"></div>'+
+    '<div class="card-actions"><form method="post" action="/logout" style="margin:0">'+
     '<input type="hidden" name="csrf" value="'+CSRF+'">'+
-    '<button type="submit" class="danger">Sign out</button></form></div>';
+    '<button type="submit" class="danger">Sign out</button></form></div></div></div>';
   markUpdated();
 }
 
@@ -2423,6 +3089,18 @@ async function projectAction(key,action,name,path){
     }catch(error){ toast(error.message,true); }
   };
   const where=path?" (in ~/srv/"+path+")":"";
+  if(action==="git-deploy"){
+    openConfirm({
+      title:"Git pull & redeploy project?",
+      target:name,
+      command:"git pull --ff-only && docker compose pull && docker compose up -d"+where,
+      warning:"Pulls fast-forward updates from Git, pulls updated images, and recreates containers. Expect a short interruption while services restart.",
+      confirmLabel:"Pull & Deploy",
+      danger:false,
+      run:run
+    });
+    return;
+  }
   if(action==="redeploy"){
     openConfirm({
       title:"Redeploy project?",
@@ -2489,9 +3167,18 @@ document.getElementById("modal-backdrop").addEventListener("click",event=>{
   if(event.target.id==="modal-backdrop") closeModal();
 });
 document.addEventListener("keydown",event=>{
-  if(event.key==="Escape") closeModal();
+  if(event.key==="Escape"){ closeModal(); closeSheet(); }
 });
 document.addEventListener("click",event=>{
+  const sheetTab=event.target.closest("[data-sheet-tab]");
+  if(sheetTab&&sheetState.mode==="new"){
+    sheetState.tab=sheetTab.dataset.sheetTab;
+    renderNewProjectSheet();
+    return;
+  }
+  if(event.target.closest("[data-project-new]")){ openNewProjectModal("compose"); return; }
+  const pe=event.target.closest("[data-project-edit]");
+  if(pe){ openEditProjectModal(pe.dataset.projectEdit); return; }
   const rangeBtn=event.target.closest("[data-range]");
   if(rangeBtn){
     historyRange=Number(rangeBtn.dataset.range);
@@ -2604,6 +3291,14 @@ function applyRoute(){
   refreshActive();    // then update in the background
 }
 window.addEventListener("hashchange",applyRoute);
+let resizeTimer=null;
+window.addEventListener("resize",()=>{
+  clearTimeout(resizeTimer);
+  resizeTimer=setTimeout(()=>{
+    if(route==="dashboard") drawDashboardCharts();
+    else if(route==="containers"&&cache.containers) drawContainerCharts(cache.containers.containers||[]);
+  },120);
+});
 if(!location.hash) history.replaceState(null,"","#/dashboard");
 applyRoute();
 prefetchAll();
@@ -2672,7 +3367,10 @@ class PanelHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "keep-alive")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        else:
+            self.send_header("Connection", "keep-alive")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -2699,6 +3397,7 @@ class PanelHandler(BaseHTTPRequestHandler):
     def _require_auth(self):
         if self._authenticated():
             return True
+        self.close_connection = True
         self._send(401, {"error": "Not signed in"})
         return False
 
@@ -2709,14 +3408,34 @@ class PanelHandler(BaseHTTPRequestHandler):
         expected = csrf_token(self._session())
         if token and hmac.compare_digest(token, expected):
             return True
+        self.close_connection = True
         self._send(403, {"error": "Invalid CSRF token"})
         return False
 
-    def _read_body(self):
+    def _read_body(self, max_bytes=512 * 1024):
         length = int(self.headers.get("Content-Length") or 0)
-        if length > 64 * 1024:
+        if length <= 0:
             return b""
-        return self.rfile.read(length) if length else b""
+        if length > max_bytes:
+            return None
+        return self.rfile.read(length)
+
+    def _read_json(self):
+        raw = self._read_body()
+        if raw is None:
+            self._send(413, {"error": "Request body too large"})
+            return None
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self._send(400, {"error": "Invalid JSON body"})
+            return None
+        if not isinstance(data, dict):
+            self._send(400, {"error": "JSON body must be an object"})
+            return None
+        return data
 
     def log_message(self, format, *args):  # noqa: A002 - stdlib signature
         log(f"{self.client_address[0]} {format % args}")
@@ -2820,6 +3539,30 @@ class PanelHandler(BaseHTTPRequestHandler):
                 )
             except DockerUnavailable as exc:
                 return self._send(502, {"error": str(exc)})
+        match = re.match(r"^/api/projects/([^/]+)/compose$", path)
+        if match:
+            if not self._require_auth():
+                return
+            project = find_project(unquote(match.group(1)))
+            if project is None:
+                return self._send(404, {"error": "Project not found"})
+            compose_path = Path(project["path"]) / project["compose_file"]
+            try:
+                content = compose_path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                return self._send(500, {"error": f"Cannot read compose file: {exc}"})
+            return self._send(
+                200,
+                {
+                    "key": project["key"],
+                    "name": project["name"],
+                    "relative_path": project["relative_path"],
+                    "compose_file": project["compose_file"],
+                    "is_git": project["is_git"],
+                    "has_env": project["has_env"],
+                    "content": content,
+                },
+            )
         match = re.match(r"^/api/jobs/([A-Za-z0-9]+)$", path)
         if match:
             if not self._require_auth():
@@ -2835,7 +3578,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         if path == "/login":
             return self._handle_login()
         if path == "/logout":
-            form = parse_qs(self._read_body().decode("utf-8", "replace"))
+            form = parse_qs((self._read_body() or b"").decode("utf-8", "replace"))
             if self._authenticated() and not self._require_csrf(form):
                 return
             return self._redirect(
@@ -2861,7 +3604,82 @@ class PanelHandler(BaseHTTPRequestHandler):
             if ok:
                 return self._send(200, {"status": "ok", "message": message})
             return self._send(502, {"error": message})
-        match = re.match(r"^/api/projects/([^/]+)/(redeploy|up|down)$", path)
+        if path == "/api/projects/create":
+            if not self._require_auth() or not self._require_csrf():
+                return
+            payload = self._read_json()
+            if payload is None:
+                return
+            project, error, status = create_project(
+                payload.get("path", ""),
+                payload.get("compose_file", "compose.yaml"),
+                payload.get("content", ""),
+                payload.get("env_content", ""),
+            )
+            if error:
+                return self._send(status, {"error": error})
+            if payload.get("deploy"):
+                job, job_err = JOBS.start(project, "redeploy")
+                if job_err:
+                    return self._send(409, {"error": job_err})
+                return self._send(
+                    202, {"status": "running", "project": project, "job_id": job["id"]}
+                )
+            return self._send(201, {"status": "ok", "project": project})
+        if path == "/api/projects/clone":
+            if not self._require_auth() or not self._require_csrf():
+                return
+            payload = self._read_json()
+            if payload is None:
+                return
+            rel, target, path_err = validate_project_path(payload.get("path", ""))
+            if path_err:
+                return self._send(400, {"error": path_err})
+            if target.exists():
+                return self._send(409, {"error": f"Directory ~/srv/{rel} already exists."})
+            repo_url, url_err = validate_git_url(payload.get("repo_url", ""))
+            if url_err:
+                return self._send(400, {"error": url_err})
+            branch, branch_err = validate_git_branch(payload.get("branch", ""))
+            if branch_err:
+                return self._send(400, {"error": branch_err})
+            job, job_err = JOBS.start_clone(
+                rel,
+                target,
+                repo_url,
+                branch=branch,
+                env_content=payload.get("env_content", ""),
+                deploy=bool(payload.get("deploy")),
+            )
+            if job_err:
+                return self._send(409, {"error": job_err})
+            return self._send(202, {"job_id": job["id"], "status": "running"})
+        match = re.match(r"^/api/projects/([^/]+)/compose$", path)
+        if match:
+            if not self._require_auth() or not self._require_csrf():
+                return
+            payload = self._read_json()
+            if payload is None:
+                return
+            project = find_project(unquote(match.group(1)))
+            if project is None:
+                return self._send(404, {"error": "Project not found"})
+            updated, error, status = update_project_compose(
+                project,
+                payload.get("content", ""),
+                payload.get("env_content", ""),
+            )
+            if error:
+                return self._send(status, {"error": error})
+            if payload.get("deploy"):
+                job, job_err = JOBS.start(updated, "redeploy")
+                if job_err:
+                    return self._send(409, {"error": job_err})
+                return self._send(
+                    202, {"status": "running", "project": updated, "job_id": job["id"]}
+                )
+            return self._send(200, {"status": "ok", "project": updated})
+        match = re.match(r"^/api/projects/([^/]+)/(redeploy|up|down|git-deploy)$", path)
         if match:
             if not self._require_auth() or not self._require_csrf():
                 return
@@ -2870,6 +3688,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             action = match.group(2)
             if project is None:
                 return self._send(404, {"error": "Project not found"})
+            if action == "git-deploy" and not project.get("is_git"):
+                return self._send(400, {"error": "This project is not a Git repository."})
             job, error = JOBS.start(project, action)
             if error:
                 return self._send(409, {"error": error})
@@ -2878,7 +3698,7 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def _handle_login(self):
         ip = self.client_address[0]
-        form = parse_qs(self._read_body().decode("utf-8", "replace"))
+        form = parse_qs((self._read_body() or b"").decode("utf-8", "replace"))
         password = (form.get("password") or [""])[0]
         if login_locked(ip):
             audit("login", ip, "locked-out")
