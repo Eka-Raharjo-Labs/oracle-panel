@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.5.0 (2026-12-31)
+# Version: 2.5.1 (2026-12-31)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -67,7 +67,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -2839,14 +2839,15 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
         font-variant-numeric:tabular-nums;line-height:1.15}
   .mon-stat .sub{font-size:12px;color:var(--muted2);font-variant-numeric:tabular-nums}
   .mon-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:stretch}
-  .uptime-ticks{display:flex;gap:2.5px;flex:1;min-width:0;align-items:center}
+  .uptime-ticks{display:flex;gap:2.5px;flex:1 1 0;min-width:0;max-width:100%;padding:2px 0;align-items:center}
   .uptime-ticks.dense{gap:1.5px}
-  .uptime-ticks i{flex:1;height:24px;border-radius:2.5px;background:var(--track);cursor:pointer;
-        transition:transform .1s ease,opacity .1s ease}
+  .uptime-ticks i{display:block;flex:1 1 0;min-width:0;height:24px;padding:0;margin:0;border:0;
+        border-radius:2px;background:var(--track);cursor:pointer;transition:transform .1s ease,opacity .1s ease}
   .uptime-ticks i:hover{transform:scaleY(1.14);opacity:.9}
-  .uptime-ticks i.up{background:#22c55e}
-  .uptime-ticks i.degraded{background:var(--orange)}
-  .uptime-ticks i.down{background:var(--red)}
+  .uptime-ticks i.bar-up{background:#22c55e}
+  .uptime-ticks i.bar-degraded{background:var(--orange)}
+  .uptime-ticks i.bar-down{background:var(--red)}
+  .uptime-ticks i.bar-empty{background:var(--track)}
   .uptime-axis{display:flex;align-items:center;justify-content:space-between;color:var(--muted);
         font-size:11px;margin-top:4px;font-variant-numeric:tabular-nums}
   .day-picker{display:inline-flex;align-items:center;gap:2px;background:var(--card);
@@ -3037,6 +3038,8 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
     .field-row{grid-template-columns:1fr}
     .day-picker{flex:1;justify-content:space-between}
     .day-picker input[type=date]{min-height:36px;font-size:14px}
+    .uptime-ticks{gap:2px}
+    .uptime-ticks.dense{gap:1px}
     .mon-card-actions button{min-height:38px;padding:6px 11px}
     #toast{left:14px;right:14px;bottom:calc(84px + env(safe-area-inset-bottom));max-width:none}
     .conn-status{font-size:12px}
@@ -3243,7 +3246,7 @@ function renderUptimeBarsHtml(m){
   const bars=m.bars||[];
   const cls="uptime-ticks"+(bars.length>36?" dense":"");
   return '<span class="'+cls+'">'+bars.map((b,idx)=>
-    '<i class="'+esc(b.status)+'" data-bar-mon="'+esc(m.id)+'" data-bar-idx="'+idx+'"></i>'
+    '<i class="bar-'+esc(b.status)+'" data-bar-mon="'+esc(m.id)+'" data-bar-idx="'+idx+'"></i>'
   ).join("")+'</span>';
 }
 let loadErrors = {};   // key -> last fetch error message
@@ -5277,14 +5280,15 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .metric-row{display:flex;align-items:center;gap:14px;min-height:38px;margin:10px 0 4px}
   .uptime-big{font-family:var(--font-display);font-size:28px;font-weight:700;letter-spacing:-.025em;
         line-height:1;font-variant-numeric:tabular-nums;min-width:86px;flex-shrink:0}
-  .uptime-ticks{display:flex;gap:2.5px;flex:1;min-width:0;align-items:center}
+  .uptime-ticks{display:flex;gap:2.5px;flex:1 1 0;min-width:0;max-width:100%;padding:2px 0;align-items:center}
   .uptime-ticks.dense{gap:1.5px}
-  .uptime-ticks i{flex:1;height:24px;border-radius:2.5px;background:var(--track);cursor:pointer;
-        transition:transform .1s ease,opacity .1s ease}
+  .uptime-ticks i{display:block;flex:1 1 0;min-width:0;height:24px;padding:0;margin:0;border:0;
+        border-radius:2px;background:var(--track);cursor:pointer;transition:transform .1s ease,opacity .1s ease}
   .uptime-ticks i:hover{transform:scaleY(1.14);opacity:.9}
-  .uptime-ticks i.up{background:#22c55e}
-  .uptime-ticks i.degraded{background:var(--orange)}
-  .uptime-ticks i.down{background:var(--red)}
+  .uptime-ticks i.bar-up{background:#22c55e}
+  .uptime-ticks i.bar-degraded{background:var(--orange)}
+  .uptime-ticks i.bar-down{background:var(--red)}
+  .uptime-ticks i.bar-empty{background:var(--track)}
   .uptime-axis{display:flex;align-items:center;justify-content:space-between;color:var(--muted);
         font-size:11px;margin-top:4px;font-variant-numeric:tabular-nums}
   .chart-wrap{margin-top:10px}
@@ -5309,6 +5313,8 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   @media(max-width:640px){
     .wrap{padding:18px 14px 40px}
     .uptime-big{font-size:22px;min-width:70px}
+    .uptime-ticks{gap:2px}
+    .uptime-ticks.dense{gap:1px}
     .banner-meta{margin-left:0;width:100%}
     .day-picker{flex:1;justify-content:space-between}
   }
@@ -5519,7 +5525,7 @@ function renderAll(){
                     '<span class="badge warn">PENDING</span>';
         const bars=m.bars||[];
         const barsHtml='<span class="uptime-ticks'+(bars.length>36?" dense":"")+'">'+
-          bars.map((b,idx)=>'<i class="'+esc(b.status)+'" data-bar-mon="'+esc(m.id)+'" data-bar-idx="'+idx+'"></i>').join("")+'</span>';
+          bars.map((b,idx)=>'<i class="bar-'+esc(b.status)+'" data-bar-mon="'+esc(m.id)+'" data-bar-idx="'+idx+'"></i>').join("")+'</span>';
         const lat=m.last_check?(m.last_check.latency_ms+" ms"):"--";
         const checked=m.last_check?fmtWhen(m.last_check.checked_at*1000):"-";
         return '<div class="card"><div class="card-head">'+
