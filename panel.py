@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #
 # panel.py - Oracle server panel (monitoring + Compose deploy layer)
-# Version: 2.4.1 (2026-12-30)
+# Version: 2.5.0 (2026-12-31)
 #
 # Purpose:
 #   A small, dependency-free web panel for a single Docker host. It shows
@@ -31,6 +31,9 @@
 #   PANEL_AUDIT_LOG       Audit log path      (default: ~/srv/panel-data/audit.log,
 #                                             outside the git checkout)
 #   PANEL_DOCKER_SOCK     Docker socket       (default: /var/run/docker.sock)
+#   PANEL_MONITORS_DB     API monitors SQLite (default: ~/srv/panel-data/monitors.db)
+#   PANEL_PUBLIC_BIND     Optional public status listener bind (default: 127.0.0.1)
+#   PANEL_PUBLIC_PORT     Optional public-only status port (default: 0 = disabled)
 #
 # Usage:
 #   panel.py                  Run the panel server.
@@ -49,18 +52,22 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "2.4.1"
+VERSION = "2.5.0"
 
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 PORT = int(os.environ.get("PANEL_PORT", "8080"))
@@ -71,6 +78,11 @@ AUDIT_LOG = Path(
     os.environ.get("PANEL_AUDIT_LOG", str(SRV_DIR / "panel-data" / "audit.log"))
 ).expanduser()
 DOCKER_SOCK = os.environ.get("PANEL_DOCKER_SOCK", "/var/run/docker.sock")
+MONITORS_DB = Path(
+    os.environ.get("PANEL_MONITORS_DB", str(AUDIT_LOG.parent / "monitors.db"))
+).expanduser()
+PUBLIC_BIND = os.environ.get("PANEL_PUBLIC_BIND", "127.0.0.1")
+PUBLIC_PORT = int(os.environ.get("PANEL_PUBLIC_PORT", "0") or "0")
 
 SESSION_COOKIE = "panel_session"
 SESSION_TTL_SECONDS = 12 * 60 * 60
@@ -88,6 +100,18 @@ GIT_SCP_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[A-Za-z0-9._/@-]+$")
 GIT_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$")
 RESERVED_PROJECT_DIRS = ("panel", "panel-data")
 MAX_COMPOSE_BYTES = 256 * 1024
+MONITOR_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+MONITOR_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+MONITOR_MIN_INTERVAL = 15
+MONITOR_MAX_INTERVAL = 3600
+MONITOR_MIN_TIMEOUT = 1
+MONITOR_MAX_TIMEOUT = 60
+MONITOR_MAX_BODY_BYTES = 16 * 1024
+MONITOR_MAX_RESPONSE_READ = 64 * 1024
+MONITOR_MAX_HEADERS = 20
+MONITOR_RAW_RETENTION_DAYS = 30
+MONITOR_HOURLY_RETENTION_DAYS = 365
+MONITOR_MAX_WINDOW_DAYS = 90
 
 
 def log(message):
@@ -1360,6 +1384,1019 @@ def refresh_caches_soon():
 
 
 # ---------------------------------------------------------------------------
+# API Monitoring (Uptime Kuma-style hourly status bars + SQLite storage)
+# ---------------------------------------------------------------------------
+
+def parse_expected_status(spec):
+    """Parse an expected HTTP status specification like '200-299' or '200,201,204'.
+
+    Returns (normalized_spec, matcher_fn). Raises ValueError on invalid input.
+    """
+    raw = (spec or "200-299").strip()
+    if not raw:
+        raw = "200-299"
+    ranges = []
+    tokens = []
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "-" in item:
+            lo_s, _, hi_s = item.partition("-")
+            try:
+                lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid status range: {item}") from exc
+            if lo < 100 or hi > 599 or lo > hi:
+                raise ValueError(f"Status range out of bounds (100-599): {item}")
+            ranges.append((lo, hi))
+            tokens.append(f"{lo}-{hi}")
+        else:
+            try:
+                code = int(item)
+            except ValueError as exc:
+                raise ValueError(f"Invalid status code: {item}") from exc
+            if code < 100 or code > 599:
+                raise ValueError(f"Status code out of bounds (100-599): {item}")
+            ranges.append((code, code))
+            tokens.append(str(code))
+    if not ranges:
+        raise ValueError("Expected status must specify at least one HTTP code or range.")
+    normalized = ",".join(tokens)
+    return normalized, (lambda c: any(lo <= c <= hi for lo, hi in ranges))
+
+
+def _sanitize_headers(raw_headers):
+    if raw_headers is None or raw_headers == "":
+        return {}
+    if isinstance(raw_headers, str):
+        try:
+            raw_headers = json.loads(raw_headers)
+        except ValueError as exc:
+            raise ValueError("Custom headers must be a valid JSON object.") from exc
+    if not isinstance(raw_headers, dict):
+        raise ValueError("Custom headers must be a JSON object of key/value pairs.")
+    if len(raw_headers) > MONITOR_MAX_HEADERS:
+        raise ValueError(f"At most {MONITOR_MAX_HEADERS} custom headers are allowed.")
+    cleaned = {}
+    for k, v in raw_headers.items():
+        ks = str(k).strip()
+        vs = str(v).strip()
+        if not ks:
+            continue
+        if any(ch in ks for ch in ("\r", "\n", "\x00")) or any(ch in vs for ch in ("\r", "\n", "\x00")):
+            raise ValueError("Header names and values cannot contain newlines.")
+        if len(ks) > 120 or len(vs) > 1024:
+            raise ValueError("Header name or value is too long.")
+        cleaned[ks] = vs
+    return cleaned
+
+
+def validate_monitor_payload(payload):
+    """Validate and normalize monitor create/update fields. Returns (data, error)."""
+    if not isinstance(payload, dict):
+        return None, "Invalid monitor payload."
+    name = str(payload.get("name") or "").strip()
+    if not name or len(name) > 80:
+        return None, "Monitor name is required (1 to 80 characters)."
+    url = str(payload.get("url") or "").strip()
+    if not url or len(url) > 1000:
+        return None, "URL is required (max 1000 characters)."
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return None, "URL cannot contain spaces or control characters."
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None, "URL must start with http:// or https:// and include a host."
+    method = str(payload.get("method") or "GET").strip().upper()
+    if method not in MONITOR_METHODS:
+        return None, f"Method must be one of: {', '.join(MONITOR_METHODS)}."
+    group_name = str(payload.get("group_name") or "").strip()
+    if len(group_name) > 50:
+        return None, "Group name must be 50 characters or fewer."
+    try:
+        interval_seconds = int(payload.get("interval_seconds", 60))
+    except (TypeError, ValueError):
+        return None, "Interval must be a number of seconds."
+    if interval_seconds < MONITOR_MIN_INTERVAL or interval_seconds > MONITOR_MAX_INTERVAL:
+        return None, f"Interval must be between {MONITOR_MIN_INTERVAL} and {MONITOR_MAX_INTERVAL} seconds."
+    try:
+        timeout_seconds = int(payload.get("timeout_seconds", 10))
+    except (TypeError, ValueError):
+        return None, "Timeout must be a number of seconds."
+    if timeout_seconds < MONITOR_MIN_TIMEOUT or timeout_seconds > MONITOR_MAX_TIMEOUT:
+        return None, f"Timeout must be between {MONITOR_MIN_TIMEOUT} and {MONITOR_MAX_TIMEOUT} seconds."
+    try:
+        expected_status, _ = parse_expected_status(payload.get("expected_status", "200-299"))
+    except ValueError as exc:
+        return None, str(exc)
+    keyword = str(payload.get("keyword") or "").strip()
+    if len(keyword) > 200:
+        return None, "Keyword must be 200 characters or fewer."
+    try:
+        headers = _sanitize_headers(payload.get("headers"))
+    except ValueError as exc:
+        return None, str(exc)
+    body = str(payload.get("body") or "")
+    if len(body.encode("utf-8")) > MONITOR_MAX_BODY_BYTES:
+        return None, f"Request body exceeds {MONITOR_MAX_BODY_BYTES // 1024} KiB limit."
+    return {
+        "name": name,
+        "url": url,
+        "method": method,
+        "group_name": group_name,
+        "interval_seconds": interval_seconds,
+        "timeout_seconds": timeout_seconds,
+        "expected_status": expected_status,
+        "keyword": keyword,
+        "headers_json": json.dumps(headers, separators=(",", ":")),
+        "body": body,
+        "verify_tls": 1 if payload.get("verify_tls", True) else 0,
+        "follow_redirects": 1 if payload.get("follow_redirects", True) else 0,
+        "enabled": 1 if payload.get("enabled", True) else 0,
+        "is_public": 1 if payload.get("is_public", True) else 0,
+        "show_url_public": 1 if payload.get("show_url_public", False) else 0,
+    }, None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _sanitize_public_error(error, status_code):
+    if status_code is not None:
+        return f"HTTP {status_code}"
+    text = (error or "").strip()
+    low = text.lower()
+    if "timed out" in low or "timeout" in low:
+        return "Connection timed out"
+    if "refused" in low:
+        return "Connection refused"
+    if "dns" in low or "name or service" in low or "getaddrinfo" in low:
+        return "DNS resolution failed"
+    if "ssl" in low or "tls" in low or "certificate" in low:
+        return "TLS error"
+    if "keyword" in low:
+        return "Unexpected response body"
+    return "Request failed" if text else ""
+
+
+def perform_http_check(monitor):
+    """Execute one HTTP check against monitor config using Python stdlib."""
+    checked_at = int(time.time())
+    started = time.perf_counter()
+    _, status_matches = parse_expected_status(monitor.get("expected_status", "200-299"))
+    method = (monitor.get("method") or "GET").upper()
+    url = monitor["url"]
+    timeout = max(1, min(MONITOR_MAX_TIMEOUT, int(monitor.get("timeout_seconds") or 10)))
+    keyword = monitor.get("keyword") or ""
+    body_text = monitor.get("body") or ""
+    data = body_text.encode("utf-8") if body_text and method in ("POST", "PUT", "PATCH", "DELETE") else None
+    try:
+        custom_headers = json.loads(monitor.get("headers_json") or "{}")
+        if not isinstance(custom_headers, dict):
+            custom_headers = {}
+    except ValueError:
+        custom_headers = {}
+    req_headers = {"User-Agent": f"OraclePanel-Monitor/{VERSION}", "Accept": "*/*"}
+    for k, v in custom_headers.items():
+        req_headers[str(k)] = str(v)
+    if data is not None and not any(k.lower() == "content-type" for k in req_headers):
+        req_headers["Content-Type"] = "application/json"
+
+    handlers = []
+    parsed_target = urlparse(url)
+    if (parsed_target.hostname or "").lower() in ("localhost", "127.0.0.1", "::1"):
+        handlers.append(urllib.request.ProxyHandler({}))
+    if not monitor.get("verify_tls", 1):
+        handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+    if not monitor.get("follow_redirects", 1):
+        handlers.append(_NoRedirectHandler())
+    opener = urllib.request.build_opener(*handlers)
+    request = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+
+    status_code = None
+    body_sample = ""
+    error = ""
+    ok = False
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            status_code = getattr(resp, "status", None) or resp.getcode()
+            if keyword and method != "HEAD":
+                body_sample = resp.read(MONITOR_MAX_RESPONSE_READ).decode("utf-8", "replace")
+            else:
+                resp.read(1024)
+    except urllib.error.HTTPError as exc:
+        status_code = exc.code
+        if keyword and method != "HEAD":
+            try:
+                body_sample = exc.read(MONITOR_MAX_RESPONSE_READ).decode("utf-8", "replace")
+            except OSError:
+                body_sample = ""
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, socket.timeout) or isinstance(reason, TimeoutError):
+            error = f"Connection timed out ({timeout}s)"
+        elif isinstance(reason, ssl.SSLError):
+            error = f"TLS error: {reason.reason or reason}"[:180]
+        elif isinstance(reason, socket.gaierror):
+            error = "DNS resolution failed"
+        elif isinstance(reason, ConnectionRefusedError):
+            error = "Connection refused"
+        else:
+            error = str(reason or exc)[:180]
+    except (socket.timeout, TimeoutError):
+        error = f"Connection timed out ({timeout}s)"
+    except (http.client.HTTPException, OSError) as exc:
+        error = str(exc)[:180]
+
+    latency_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
+    if status_code is not None:
+        if status_matches(status_code):
+            if keyword and keyword not in body_sample:
+                ok = False
+                error = f"Keyword not found (HTTP {status_code})"
+            else:
+                ok = True
+                error = ""
+        else:
+            ok = False
+            error = f"HTTP {status_code} (expected {monitor.get('expected_status', '200-299')})"
+    return {
+        "checked_at": checked_at,
+        "ok": 1 if ok else 0,
+        "status_code": status_code,
+        "latency_ms": latency_ms,
+        "error": error,
+    }
+
+
+DEFAULT_MONITOR_SETTINGS = {
+    "public_enabled": "1",
+    "public_title": "API Status",
+    "public_description": "Live availability and hourly uptime status for monitored services.",
+}
+
+
+class MonitorManager:
+    """SQLite-backed API monitor store and background probe scheduler."""
+
+    def __init__(self, db_path=None):
+        self._db_path = Path(db_path) if db_path else MONITORS_DB
+        self._db_lock = threading.Lock()
+        self._conn = None
+        self._state_lock = threading.Lock()
+        self._next_check_at = {}
+        self._in_flight = set()
+        self._last_prune_at = 0.0
+        self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="monitor")
+        self._wake = threading.Event()
+
+    def _db(self):
+        if self._conn is None:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self._db_path), timeout=15, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS monitors (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    method TEXT NOT NULL DEFAULT 'GET',
+                    group_name TEXT NOT NULL DEFAULT '',
+                    interval_seconds INTEGER NOT NULL DEFAULT 60,
+                    timeout_seconds INTEGER NOT NULL DEFAULT 10,
+                    expected_status TEXT NOT NULL DEFAULT '200-299',
+                    keyword TEXT NOT NULL DEFAULT '',
+                    headers_json TEXT NOT NULL DEFAULT '{}',
+                    body TEXT NOT NULL DEFAULT '',
+                    verify_tls INTEGER NOT NULL DEFAULT 1,
+                    follow_redirects INTEGER NOT NULL DEFAULT 1,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    is_public INTEGER NOT NULL DEFAULT 1,
+                    show_url_public INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS monitor_checks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    monitor_id TEXT NOT NULL,
+                    checked_at INTEGER NOT NULL,
+                    ok INTEGER NOT NULL,
+                    status_code INTEGER,
+                    latency_ms INTEGER NOT NULL,
+                    error TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_checks_monitor_time
+                    ON monitor_checks(monitor_id, checked_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_checks_ok_time
+                    ON monitor_checks(ok, checked_at DESC);
+                CREATE TABLE IF NOT EXISTS monitor_hourly (
+                    monitor_id TEXT NOT NULL,
+                    hour_epoch INTEGER NOT NULL,
+                    total_checks INTEGER NOT NULL DEFAULT 0,
+                    up_checks INTEGER NOT NULL DEFAULT 0,
+                    down_checks INTEGER NOT NULL DEFAULT 0,
+                    latency_sum_ms INTEGER NOT NULL DEFAULT 0,
+                    latency_min_ms INTEGER,
+                    latency_max_ms INTEGER,
+                    last_status_code INTEGER,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    last_checked_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (monitor_id, hour_epoch),
+                    FOREIGN KEY (monitor_id) REFERENCES monitors(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_hourly_time
+                    ON monitor_hourly(hour_epoch);
+                CREATE TABLE IF NOT EXISTS monitor_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
+            for k, v in DEFAULT_MONITOR_SETTINGS.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO monitor_settings(key, value) VALUES (?, ?)",
+                    (k, v),
+                )
+            conn.commit()
+            self._conn = conn
+        return self._conn
+
+    def get_settings(self):
+        with self._db_lock:
+            rows = self._db().execute("SELECT key, value FROM monitor_settings").fetchall()
+        raw = dict(DEFAULT_MONITOR_SETTINGS)
+        for row in rows:
+            raw[row["key"]] = row["value"]
+        return {
+            "public_enabled": raw.get("public_enabled", "1") == "1",
+            "public_title": raw.get("public_title", DEFAULT_MONITOR_SETTINGS["public_title"]),
+            "public_description": raw.get(
+                "public_description", DEFAULT_MONITOR_SETTINGS["public_description"]
+            ),
+            "public_url_path": "/status",
+            "public_listener": f"{PUBLIC_BIND}:{PUBLIC_PORT}" if PUBLIC_PORT > 0 else None,
+        }
+
+    def update_settings(self, payload):
+        if not isinstance(payload, dict):
+            return None, "Invalid settings payload."
+        public_enabled = "1" if payload.get("public_enabled", True) else "0"
+        title = str(payload.get("public_title") or "").strip() or DEFAULT_MONITOR_SETTINGS["public_title"]
+        desc = str(payload.get("public_description") or "").strip()
+        if len(title) > 80:
+            return None, "Public page title must be 80 characters or fewer."
+        if len(desc) > 240:
+            return None, "Public page description must be 240 characters or fewer."
+        with self._db_lock:
+            conn = self._db()
+            for k, v in (
+                ("public_enabled", public_enabled),
+                ("public_title", title),
+                ("public_description", desc),
+            ):
+                conn.execute(
+                    "INSERT INTO monitor_settings(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (k, v),
+                )
+            conn.commit()
+        audit("monitor.settings", "public-status", "succeeded")
+        return self.get_settings(), None
+
+    def _row_to_monitor(self, row):
+        try:
+            headers = json.loads(row["headers_json"] or "{}")
+            if not isinstance(headers, dict):
+                headers = {}
+        except ValueError:
+            headers = {}
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "url": row["url"],
+            "method": row["method"],
+            "group_name": row["group_name"],
+            "interval_seconds": row["interval_seconds"],
+            "timeout_seconds": row["timeout_seconds"],
+            "expected_status": row["expected_status"],
+            "keyword": row["keyword"],
+            "headers": headers,
+            "body": row["body"],
+            "verify_tls": bool(row["verify_tls"]),
+            "follow_redirects": bool(row["follow_redirects"]),
+            "enabled": bool(row["enabled"]),
+            "is_public": bool(row["is_public"]),
+            "show_url_public": bool(row["show_url_public"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def get_monitor(self, monitor_id):
+        if not MONITOR_ID_RE.match(monitor_id or ""):
+            return None
+        with self._db_lock:
+            row = self._db().execute(
+                "SELECT * FROM monitors WHERE id = ?", (monitor_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def create_monitor(self, payload):
+        data, err = validate_monitor_payload(payload)
+        if err:
+            return None, err, 400
+        now = int(time.time())
+        monitor_id = secrets.token_hex(6)
+        with self._db_lock:
+            conn = self._db()
+            conn.execute(
+                """
+                INSERT INTO monitors (
+                    id, name, url, method, group_name, interval_seconds, timeout_seconds,
+                    expected_status, keyword, headers_json, body, verify_tls,
+                    follow_redirects, enabled, is_public, show_url_public,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    monitor_id, data["name"], data["url"], data["method"],
+                    data["group_name"], data["interval_seconds"], data["timeout_seconds"],
+                    data["expected_status"], data["keyword"], data["headers_json"],
+                    data["body"], data["verify_tls"], data["follow_redirects"],
+                    data["enabled"], data["is_public"], data["show_url_public"],
+                    now, now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM monitors WHERE id = ?", (monitor_id,)).fetchone()
+        with self._state_lock:
+            self._next_check_at[monitor_id] = 0
+        self._wake.set()
+        audit("monitor.create", data["name"].replace(" ", "_"), "succeeded")
+        return self._row_to_monitor(row), None, 201
+
+    def update_monitor(self, monitor_id, payload):
+        if not MONITOR_ID_RE.match(monitor_id or ""):
+            return None, "Invalid monitor id.", 400
+        data, err = validate_monitor_payload(payload)
+        if err:
+            return None, err, 400
+        now = int(time.time())
+        with self._db_lock:
+            conn = self._db()
+            cur = conn.execute(
+                """
+                UPDATE monitors SET
+                    name=?, url=?, method=?, group_name=?, interval_seconds=?,
+                    timeout_seconds=?, expected_status=?, keyword=?, headers_json=?,
+                    body=?, verify_tls=?, follow_redirects=?, enabled=?, is_public=?,
+                    show_url_public=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    data["name"], data["url"], data["method"], data["group_name"],
+                    data["interval_seconds"], data["timeout_seconds"],
+                    data["expected_status"], data["keyword"], data["headers_json"],
+                    data["body"], data["verify_tls"], data["follow_redirects"],
+                    data["enabled"], data["is_public"], data["show_url_public"],
+                    now, monitor_id,
+                ),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return None, "Monitor not found.", 404
+            row = conn.execute("SELECT * FROM monitors WHERE id = ?", (monitor_id,)).fetchone()
+        with self._state_lock:
+            if data["enabled"]:
+                self._next_check_at[monitor_id] = 0
+            else:
+                self._next_check_at.pop(monitor_id, None)
+        self._wake.set()
+        audit("monitor.update", data["name"].replace(" ", "_"), "succeeded")
+        return self._row_to_monitor(row), None, 200
+
+    def delete_monitor(self, monitor_id):
+        if not MONITOR_ID_RE.match(monitor_id or ""):
+            return False, "Invalid monitor id.", 400
+        with self._db_lock:
+            conn = self._db()
+            row = conn.execute("SELECT name FROM monitors WHERE id = ?", (monitor_id,)).fetchone()
+            if row is None:
+                return False, "Monitor not found.", 404
+            conn.execute("DELETE FROM monitors WHERE id = ?", (monitor_id,))
+            conn.commit()
+        with self._state_lock:
+            self._next_check_at.pop(monitor_id, None)
+        audit("monitor.delete", row["name"].replace(" ", "_"), "succeeded")
+        return True, None, 200
+
+    def toggle_monitor(self, monitor_id):
+        if not MONITOR_ID_RE.match(monitor_id or ""):
+            return None, "Invalid monitor id.", 400
+        now = int(time.time())
+        with self._db_lock:
+            conn = self._db()
+            row = conn.execute("SELECT name, enabled FROM monitors WHERE id = ?", (monitor_id,)).fetchone()
+            if row is None:
+                return None, "Monitor not found.", 404
+            new_enabled = 0 if row["enabled"] else 1
+            conn.execute(
+                "UPDATE monitors SET enabled = ?, updated_at = ? WHERE id = ?",
+                (new_enabled, now, monitor_id),
+            )
+            conn.commit()
+            updated = conn.execute("SELECT * FROM monitors WHERE id = ?", (monitor_id,)).fetchone()
+        with self._state_lock:
+            if new_enabled:
+                self._next_check_at[monitor_id] = 0
+            else:
+                self._next_check_at.pop(monitor_id, None)
+        self._wake.set()
+        audit(
+            "monitor.resume" if new_enabled else "monitor.pause",
+            row["name"].replace(" ", "_"),
+            "succeeded",
+        )
+        return self._row_to_monitor(updated), None, 200
+
+    def record_check(self, monitor_id, result):
+        checked_at = int(result["checked_at"])
+        ok = 1 if result["ok"] else 0
+        up_inc = 1 if ok else 0
+        down_inc = 0 if ok else 1
+        status_code = result.get("status_code")
+        latency_ms = max(0, int(result.get("latency_ms") or 0))
+        error = str(result.get("error") or "")[:240]
+        hour_epoch = (checked_at // 3600) * 3600
+        with self._db_lock:
+            conn = self._db()
+            exists = conn.execute("SELECT 1 FROM monitors WHERE id = ?", (monitor_id,)).fetchone()
+            if not exists:
+                return
+            conn.execute(
+                """
+                INSERT INTO monitor_checks (monitor_id, checked_at, ok, status_code, latency_ms, error)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (monitor_id, checked_at, ok, status_code, latency_ms, error),
+            )
+            conn.execute(
+                """
+                INSERT INTO monitor_hourly (
+                    monitor_id, hour_epoch, total_checks, up_checks, down_checks,
+                    latency_sum_ms, latency_min_ms, latency_max_ms,
+                    last_status_code, last_error, last_checked_at
+                ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(monitor_id, hour_epoch) DO UPDATE SET
+                    total_checks = total_checks + 1,
+                    up_checks = up_checks + excluded.up_checks,
+                    down_checks = down_checks + excluded.down_checks,
+                    latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
+                    latency_min_ms = CASE
+                        WHEN latency_min_ms IS NULL OR excluded.latency_min_ms < latency_min_ms
+                        THEN excluded.latency_min_ms ELSE latency_min_ms END,
+                    latency_max_ms = CASE
+                        WHEN latency_max_ms IS NULL OR excluded.latency_max_ms > latency_max_ms
+                        THEN excluded.latency_max_ms ELSE latency_max_ms END,
+                    last_status_code = excluded.last_status_code,
+                    last_error = CASE WHEN excluded.down_checks > 0 THEN excluded.last_error ELSE last_error END,
+                    last_checked_at = CASE
+                        WHEN excluded.last_checked_at >= last_checked_at
+                        THEN excluded.last_checked_at ELSE last_checked_at END
+                """,
+                (
+                    monitor_id, hour_epoch, up_inc, down_inc,
+                    latency_ms, latency_ms, latency_ms,
+                    status_code, error, checked_at,
+                ),
+            )
+            conn.commit()
+
+    def check_now(self, monitor_id):
+        mon = self.get_monitor(monitor_id)
+        if mon is None:
+            return None, "Monitor not found.", 404
+        result = perform_http_check(mon)
+        self.record_check(monitor_id, result)
+        with self._state_lock:
+            self._next_check_at[monitor_id] = time.time() + max(
+                MONITOR_MIN_INTERVAL, int(mon["interval_seconds"])
+            )
+        return {
+            "checked_at": result["checked_at"],
+            "ok": bool(result["ok"]),
+            "status_code": result["status_code"],
+            "latency_ms": result["latency_ms"],
+            "error": result["error"],
+        }, None, 200
+
+    def _run_one(self, mon):
+        monitor_id = mon["id"]
+        try:
+            result = perform_http_check(mon)
+            self.record_check(monitor_id, result)
+        except Exception as exc:
+            log(f"WARNING: monitor check failed for {monitor_id}: {exc}")
+        finally:
+            with self._state_lock:
+                self._in_flight.discard(monitor_id)
+                self._next_check_at[monitor_id] = time.time() + max(
+                    MONITOR_MIN_INTERVAL, int(mon["interval_seconds"])
+                )
+
+    def _prune_old_data(self):
+        now = int(time.time())
+        raw_cutoff = now - MONITOR_RAW_RETENTION_DAYS * 86400
+        hourly_cutoff = now - MONITOR_HOURLY_RETENTION_DAYS * 86400
+        with self._db_lock:
+            conn = self._db()
+            conn.execute("DELETE FROM monitor_checks WHERE checked_at < ?", (raw_cutoff,))
+            conn.execute("DELETE FROM monitor_hourly WHERE hour_epoch < ?", (hourly_cutoff,))
+            conn.commit()
+
+    def run_forever(self):
+        while True:
+            try:
+                now = time.time()
+                if now - self._last_prune_at > 3600:
+                    self._prune_old_data()
+                    self._last_prune_at = now
+                with self._db_lock:
+                    rows = self._db().execute(
+                        "SELECT * FROM monitors WHERE enabled = 1"
+                    ).fetchall()
+                due = []
+                with self._state_lock:
+                    for row in rows:
+                        mid = row["id"]
+                        if mid in self._in_flight:
+                            continue
+                        next_at = self._next_check_at.get(mid, 0)
+                        if next_at <= now:
+                            self._in_flight.add(mid)
+                            due.append(dict(row))
+                for mon in due:
+                    self._pool.submit(self._run_one, mon)
+            except Exception as exc:
+                log(f"WARNING: monitor scheduler error: {exc}")
+            self._wake.wait(1.0)
+            self._wake.clear()
+
+    def query_status(self, start=None, end=None, bucket_seconds=None, public_only=False):
+        now = int(time.time())
+        now_hour = (now // 3600) * 3600
+        if start is None or end is None:
+            end_ts = now_hour + 3600
+            start_ts = end_ts - 24 * 3600
+        else:
+            start_ts = (int(start) // 3600) * 3600
+            end_ts = ((int(end) + 3599) // 3600) * 3600
+            if end_ts <= start_ts:
+                end_ts = start_ts + 24 * 3600
+            max_span = MONITOR_MAX_WINDOW_DAYS * 86400
+            if end_ts - start_ts > max_span:
+                start_ts = end_ts - max_span
+
+        span = end_ts - start_ts
+        if bucket_seconds in (3600, 21600, 86400):
+            bsec = bucket_seconds
+        elif span <= 72 * 3600:
+            bsec = 3600
+        elif span <= 14 * 86400:
+            bsec = 21600
+        else:
+            bsec = 86400
+        # Keep bucket count bounded (max 96 bars per monitor).
+        while (span + bsec - 1) // bsec > 96:
+            if bsec < 21600:
+                bsec = 21600
+            elif bsec < 86400:
+                bsec = 86400
+            else:
+                start_ts = end_ts - 96 * 86400
+                span = end_ts - start_ts
+                break
+
+        bucket_count = max(1, (end_ts - start_ts + bsec - 1) // bsec)
+        settings = self.get_settings()
+
+        with self._db_lock:
+            conn = self._db()
+            if public_only:
+                m_rows = conn.execute(
+                    "SELECT * FROM monitors WHERE is_public = 1 "
+                    "ORDER BY group_name COLLATE NOCASE, name COLLATE NOCASE"
+                ).fetchall()
+            else:
+                m_rows = conn.execute(
+                    "SELECT * FROM monitors "
+                    "ORDER BY group_name COLLATE NOCASE, name COLLATE NOCASE"
+                ).fetchall()
+
+            ids = [r["id"] for r in m_rows]
+            hourly_by_mon = {mid: [] for mid in ids}
+            latest_by_mon = {}
+            checks_by_mon = {mid: [] for mid in ids}
+            incidents = []
+
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                h_rows = conn.execute(
+                    f"SELECT * FROM monitor_hourly "
+                    f"WHERE monitor_id IN ({placeholders}) AND hour_epoch >= ? AND hour_epoch < ? "
+                    f"ORDER BY hour_epoch ASC",
+                    (*ids, start_ts, end_ts),
+                ).fetchall()
+                for hr in h_rows:
+                    hourly_by_mon[hr["monitor_id"]].append(hr)
+
+                l_rows = conn.execute(
+                    f"""
+                    SELECT monitor_id, checked_at, ok, status_code, latency_ms, error
+                    FROM (
+                        SELECT monitor_id, checked_at, ok, status_code, latency_ms, error,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY monitor_id ORDER BY checked_at DESC, id DESC
+                               ) AS rn
+                        FROM monitor_checks
+                        WHERE monitor_id IN ({placeholders})
+                    )
+                    WHERE rn = 1
+                    """,
+                    ids,
+                ).fetchall()
+                for lr in l_rows:
+                    latest_by_mon[lr["monitor_id"]] = lr
+
+                c_rows = conn.execute(
+                    f"SELECT monitor_id, checked_at, latency_ms FROM monitor_checks "
+                    f"WHERE monitor_id IN ({placeholders}) AND checked_at >= ? AND checked_at < ? "
+                    f"ORDER BY checked_at ASC",
+                    (*ids, start_ts, end_ts),
+                ).fetchall()
+                for cr in c_rows:
+                    checks_by_mon[cr["monitor_id"]].append((cr["checked_at"], cr["latency_ms"]))
+
+                inc_rows = conn.execute(
+                    f"SELECT c.monitor_id, m.name AS monitor_name, c.checked_at, "
+                    f"c.status_code, c.latency_ms, c.error "
+                    f"FROM monitor_checks c JOIN monitors m ON m.id = c.monitor_id "
+                    f"WHERE c.monitor_id IN ({placeholders}) AND c.ok = 0 "
+                    f"AND c.checked_at >= ? AND c.checked_at < ? "
+                    f"ORDER BY c.checked_at DESC LIMIT 25",
+                    (*ids, start_ts, end_ts),
+                ).fetchall()
+                for ir in inc_rows:
+                    incidents.append(
+                        {
+                            "monitor_id": ir["monitor_id"],
+                            "monitor_name": ir["monitor_name"],
+                            "checked_at": ir["checked_at"],
+                            "status_code": ir["status_code"],
+                            "latency_ms": ir["latency_ms"],
+                            "error": (
+                                _sanitize_public_error(ir["error"], ir["status_code"])
+                                if public_only
+                                else ir["error"]
+                            ),
+                        }
+                    )
+
+        monitors_out = []
+        up_count = down_count = paused_count = pending_count = public_count = 0
+        sum_up_checks = sum_total_checks = 0
+        sum_latency = sum_latency_n = 0
+
+        for row in m_rows:
+            mid = row["id"]
+            if row["is_public"]:
+                public_count += 1
+            last = latest_by_mon.get(mid)
+            if not row["enabled"]:
+                status = "paused"
+                paused_count += 1
+            elif last is None:
+                status = "pending"
+                pending_count += 1
+            elif last["ok"]:
+                status = "up"
+                up_count += 1
+            else:
+                status = "down"
+                down_count += 1
+
+            buckets = [
+                {
+                    "start": start_ts + i * bsec,
+                    "end": min(end_ts, start_ts + (i + 1) * bsec),
+                    "total": 0,
+                    "up": 0,
+                    "down": 0,
+                    "lat_sum": 0,
+                    "min_ms": None,
+                    "max_ms": None,
+                    "last_code": None,
+                    "last_error": "",
+                    "last_ts": 0,
+                }
+                for i in range(bucket_count)
+            ]
+            mon_total = mon_up = mon_down = mon_lat_sum = 0
+            mon_min = mon_max = None
+
+            for hr in hourly_by_mon.get(mid, []):
+                idx = (hr["hour_epoch"] - start_ts) // bsec
+                if idx < 0 or idx >= bucket_count:
+                    continue
+                b = buckets[idx]
+                b["total"] += hr["total_checks"]
+                b["up"] += hr["up_checks"]
+                b["down"] += hr["down_checks"]
+                b["lat_sum"] += hr["latency_sum_ms"]
+                if hr["latency_min_ms"] is not None:
+                    b["min_ms"] = (
+                        hr["latency_min_ms"]
+                        if b["min_ms"] is None
+                        else min(b["min_ms"], hr["latency_min_ms"])
+                    )
+                if hr["latency_max_ms"] is not None:
+                    b["max_ms"] = (
+                        hr["latency_max_ms"]
+                        if b["max_ms"] is None
+                        else max(b["max_ms"], hr["latency_max_ms"])
+                    )
+                if hr["last_checked_at"] >= b["last_ts"]:
+                    b["last_ts"] = hr["last_checked_at"]
+                    b["last_code"] = hr["last_status_code"]
+                if hr["down_checks"] > 0 and hr["last_error"]:
+                    b["last_error"] = hr["last_error"]
+
+                mon_total += hr["total_checks"]
+                mon_up += hr["up_checks"]
+                mon_down += hr["down_checks"]
+                mon_lat_sum += hr["latency_sum_ms"]
+                if hr["latency_min_ms"] is not None:
+                    mon_min = hr["latency_min_ms"] if mon_min is None else min(mon_min, hr["latency_min_ms"])
+                if hr["latency_max_ms"] is not None:
+                    mon_max = hr["latency_max_ms"] if mon_max is None else max(mon_max, hr["latency_max_ms"])
+
+            bars = []
+            for b in buckets:
+                tot = b["total"]
+                if tot == 0:
+                    b_status = "empty"
+                    b_uptime = None
+                    b_avg = None
+                else:
+                    b_uptime = round(100.0 * b["up"] / tot, 2)
+                    b_avg = int(round(b["lat_sum"] / tot))
+                    if b["down"] == 0:
+                        b_status = "up"
+                    elif b["up"] == 0:
+                        b_status = "down"
+                    else:
+                        b_status = "degraded"
+                bars.append(
+                    {
+                        "start": b["start"],
+                        "end": b["end"],
+                        "status": b_status,
+                        "uptime_pct": b_uptime,
+                        "total": tot,
+                        "up": b["up"],
+                        "down": b["down"],
+                        "avg_ms": b_avg,
+                        "min_ms": b["min_ms"],
+                        "max_ms": b["max_ms"],
+                        "last_code": b["last_code"],
+                        "last_error": (
+                            _sanitize_public_error(b["last_error"], b["last_code"])
+                            if public_only
+                            else b["last_error"]
+                        ),
+                    }
+                )
+
+            raw_pts = checks_by_mon.get(mid, [])
+            if raw_pts:
+                lat_points = [[t, int(round(v))] for t, v in _downsample(raw_pts, max_points=100)]
+            else:
+                # Fall back to hourly averages when raw checks were pruned for older dates.
+                lat_points = [
+                    [b["start"] + bsec // 2, b["avg_ms"]]
+                    for b in bars
+                    if b["avg_ms"] is not None
+                ]
+
+            uptime_pct = round(100.0 * mon_up / mon_total, 2) if mon_total else None
+            avg_ms = int(round(mon_lat_sum / mon_total)) if mon_total else None
+            sum_up_checks += mon_up
+            sum_total_checks += mon_total
+            if mon_total:
+                sum_latency += mon_lat_sum
+                sum_latency_n += mon_total
+
+            last_check = None
+            if last is not None:
+                last_check = {
+                    "checked_at": last["checked_at"],
+                    "ok": bool(last["ok"]),
+                    "status_code": last["status_code"],
+                    "latency_ms": last["latency_ms"],
+                    "error": (
+                        _sanitize_public_error(last["error"], last["status_code"])
+                        if public_only
+                        else last["error"]
+                    ),
+                }
+
+            if public_only:
+                item = {
+                    "id": mid,
+                    "name": row["name"],
+                    "group_name": row["group_name"],
+                    "method": row["method"],
+                    "interval_seconds": row["interval_seconds"],
+                    "enabled": bool(row["enabled"]),
+                    "status": status,
+                    "last_check": last_check,
+                    "uptime_pct": uptime_pct,
+                    "total_checks": mon_total,
+                    "up_checks": mon_up,
+                    "down_checks": mon_down,
+                    "avg_latency_ms": avg_ms,
+                    "min_latency_ms": mon_min,
+                    "max_latency_ms": mon_max,
+                    "bars": bars,
+                    "latency_points": lat_points,
+                }
+                if row["show_url_public"]:
+                    item["url"] = row["url"]
+            else:
+                item = self._row_to_monitor(row)
+                item.update(
+                    {
+                        "status": status,
+                        "last_check": last_check,
+                        "uptime_pct": uptime_pct,
+                        "total_checks": mon_total,
+                        "up_checks": mon_up,
+                        "down_checks": mon_down,
+                        "avg_latency_ms": avg_ms,
+                        "min_latency_ms": mon_min,
+                        "max_latency_ms": mon_max,
+                        "bars": bars,
+                        "latency_points": lat_points,
+                    }
+                )
+            monitors_out.append(item)
+
+        overall_uptime = (
+            round(100.0 * sum_up_checks / sum_total_checks, 2) if sum_total_checks else None
+        )
+        overall_latency = int(round(sum_latency / sum_latency_n)) if sum_latency_n else None
+
+        result = {
+            "window": {
+                "start": start_ts,
+                "end": end_ts,
+                "bucket_seconds": bsec,
+                "buckets": bucket_count,
+            },
+            "summary": {
+                "total": len(monitors_out),
+                "up": up_count,
+                "down": down_count,
+                "paused": paused_count,
+                "pending": pending_count,
+                "public_count": public_count,
+                "overall_uptime_pct": overall_uptime,
+                "avg_latency_ms": overall_latency,
+            },
+            "monitors": monitors_out,
+            "incidents": incidents,
+            "updated_at": now,
+        }
+        if public_only:
+            result["page"] = {
+                "title": settings["public_title"],
+                "description": settings["public_description"],
+            }
+        else:
+            result["settings"] = settings
+        return result
+
+
+MONITORS = MonitorManager()
+
+
+# ---------------------------------------------------------------------------
 # Frontend (embedded)
 # ---------------------------------------------------------------------------
 
@@ -1792,6 +2829,63 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   .span-memory{grid-column:span 5}
   .span-third{grid-column:span 4}
   .span-half{grid-column:span 6}
+  .span-full{grid-column:span 12}
+  /* API Monitoring (v2.5) */
+  .mon-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:16px 0 14px}
+  .mon-stat{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 16px;
+        display:flex;flex-direction:column;gap:4px;min-width:0}
+  .mon-stat .k{font-size:12px;color:var(--muted);font-weight:600}
+  .mon-stat .v{font-family:var(--font-display);font-size:24px;font-weight:700;letter-spacing:-.02em;
+        font-variant-numeric:tabular-nums;line-height:1.15}
+  .mon-stat .sub{font-size:12px;color:var(--muted2);font-variant-numeric:tabular-nums}
+  .mon-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:stretch}
+  .uptime-ticks{display:flex;gap:2.5px;flex:1;min-width:0;align-items:center}
+  .uptime-ticks.dense{gap:1.5px}
+  .uptime-ticks i{flex:1;height:24px;border-radius:2.5px;background:var(--track);cursor:pointer;
+        transition:transform .1s ease,opacity .1s ease}
+  .uptime-ticks i:hover{transform:scaleY(1.14);opacity:.9}
+  .uptime-ticks i.up{background:#22c55e}
+  .uptime-ticks i.degraded{background:var(--orange)}
+  .uptime-ticks i.down{background:var(--red)}
+  .uptime-axis{display:flex;align-items:center;justify-content:space-between;color:var(--muted);
+        font-size:11px;margin-top:4px;font-variant-numeric:tabular-nums}
+  .day-picker{display:inline-flex;align-items:center;gap:2px;background:var(--card);
+        border:1px solid var(--input-border);border-radius:9px;padding:2px 4px}
+  .day-picker button{border:0;background:transparent;padding:4px 8px;min-height:28px;
+        font-size:13px;border-radius:6px;line-height:1}
+  .day-picker button:hover:not(:disabled){background:var(--hover)}
+  .day-picker input[type=date]{border:0;background:transparent;padding:4px 6px;font-size:13px;
+        font-variant-numeric:tabular-nums;min-height:28px;color:var(--text)}
+  .day-picker input[type=date]:focus{outline:none}
+  .mon-dash-list{display:grid;gap:10px;margin-top:12px}
+  .mon-dash-row{padding:11px 14px;border:1px solid var(--line);border-radius:11px;
+        background:var(--strip);display:flex;flex-direction:column;gap:6px}
+  .mon-dash-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+  .mon-dash-head strong{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;
+        text-overflow:ellipsis}
+  .mon-dash-url{color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;
+        text-overflow:ellipsis;max-width:340px}
+  .mon-dash-row .metric-row{margin:2px 0 0;min-height:28px}
+  .mon-dash-row .cpu-big{font-size:21px;min-width:74px}
+  .mon-card-actions{display:flex;gap:7px;flex-wrap:wrap;align-items:center;padding-top:12px;
+        border-top:1px solid var(--line);margin-top:10px}
+  .mon-card-actions button{padding:5px 11px;font-size:12.5px}
+  .mon-card-actions .spacer{flex:1}
+  .mon-err{color:var(--red)}
+  .toggle-list{display:grid;gap:8px}
+  .toggle-row{display:flex;align-items:center;justify-content:space-between;gap:12px;
+        padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:var(--side)}
+  .toggle-row .tl-meta{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .toggle-row .tl-title{font-size:13px;font-weight:600;color:var(--text)}
+  .toggle-row .tl-sub{font-size:11.5px;color:var(--muted);line-height:1.35}
+  .mon-filter-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:14px 0}
+  .mon-filter-bar .spacer{flex:1}
+  .mon-filter-bar input[type=search]{min-width:min(240px,80vw)}
+  .inc-card{margin-top:16px}
+  .pub-url-box{display:flex;align-items:center;gap:8px;background:var(--strip);
+        border:1px solid var(--line);border-radius:10px;padding:9px 12px}
+  .pub-url-box code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+        font-family:inherit;font-size:13px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
   /* Compact 2-column Storage breakdown */
   .breakdown-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 20px;margin-top:14px}
   .bitem{display:flex;align-items:center;gap:8px;font-size:12.5px;min-width:0}
@@ -1886,7 +2980,9 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
     .grid-3{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-2-1{grid-template-columns:1fr}
   }
   @media(max-width:860px){
-    .span-storage,.span-memory,.span-third,.span-half{grid-column:span 12}
+    .span-storage,.span-memory,.span-third,.span-half,.span-full{grid-column:span 12}
+    .mon-grid{grid-template-columns:1fr}
+    .mon-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
     .vol-pills{grid-template-columns:repeat(3,minmax(0,1fr))}
   }
   @media(max-width:768px){
@@ -1939,6 +3035,9 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
     .sheet-foot{padding:12px 16px calc(12px + env(safe-area-inset-bottom))}
     .sheet-foot button{flex:1;min-height:44px}
     .field-row{grid-template-columns:1fr}
+    .day-picker{flex:1;justify-content:space-between}
+    .day-picker input[type=date]{min-height:36px;font-size:14px}
+    .mon-card-actions button{min-height:38px;padding:6px 11px}
     #toast{left:14px;right:14px;bottom:calc(84px + env(safe-area-inset-bottom));max-width:none}
     .conn-status{font-size:12px}
     .mem-nums{gap:12px}
@@ -1969,6 +3068,7 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
     <a href="#/dashboard" data-route="dashboard"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg>Dashboard</a>
     <a href="#/containers" data-route="containers"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 20 7.5v9l-8 4-8-4v-9l8-4Z"/><path d="M4 7.5l8 4 8-4"/><path d="M12 11.5v9"/></svg>Containers</a>
     <a href="#/projects" data-route="projects"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10.5Z"/></svg>Projects</a>
+    <a href="#/monitors" data-route="monitors"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 12h4l2.2-6 4.6 12 2.2-6h4"/></svg>Monitors</a>
     <a href="#/deployments" data-route="deployments"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 16.5v-9"/><path d="m8.2 11.2 3.8-3.8 3.8 3.8"/></svg>Deployments</a>
     <a href="#/logs" data-route="logs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 6.5h11M8.5 12h11M8.5 17.5h11"/><circle cx="4.8" cy="6.5" r="1" fill="currentColor" stroke="none"/><circle cx="4.8" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4.8" cy="17.5" r="1" fill="currentColor" stroke="none"/></svg>Logs</a>
     <a href="#/settings" data-route="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 3.8v2.6M12 17.6v2.6M3.8 12h2.6M17.6 12h2.6M6.2 6.2l1.8 1.8M16 16l1.8 1.8M17.8 6.2 16 8M8 16l-1.8 1.8"/></svg>Settings</a>
@@ -2003,6 +3103,7 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
   <section class="view" id="view-dashboard"></section>
   <section class="view" id="view-containers"></section>
   <section class="view" id="view-projects"></section>
+  <section class="view" id="view-monitors"></section>
   <section class="view" id="view-deployments"></section>
   <section class="view" id="view-logs"></section>
   <section class="view" id="view-settings"></section>
@@ -2045,15 +3146,106 @@ document.documentElement.dataset.theme=t;}catch(e){document.documentElement.data
 <div id="chart-tip"></div>
 <script>
 const CSRF = "__CSRF__";
-const ROUTES = ["dashboard","containers","projects","deployments","logs","settings"];
+const ROUTES = ["dashboard","containers","projects","monitors","deployments","logs","settings"];
 const TITLES = {dashboard:"Dashboard",containers:"Containers",projects:"Projects",
-                deployments:"Deployments",logs:"Logs",settings:"Settings"};
+                monitors:"API Monitors",deployments:"Deployments",logs:"Logs",settings:"Settings"};
 let route = "dashboard";
 let cache = {host:null, containers:null, projects:null, storage:null,
-             deployments:null, settings:null, history:null};
+             deployments:null, settings:null, history:null, monitors:null};
 let historyRange = 900;  // seconds; full 1h series cached, sliced locally
 try{ const r=Number(localStorage.getItem("panel-range"));
      if([300,900,3600].includes(r)) historyRange=r; }catch(e){}
+function todayIsoLocal(){
+  const d=new Date();
+  return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+}
+function shiftIsoDate(iso,deltaDays){
+  const parts=String(iso||todayIsoLocal()).split("-").map(Number);
+  const d=new Date(parts[0],(parts[1]||1)-1,(parts[2]||1)+deltaDays);
+  return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+}
+function localMidnightEpoch(iso){
+  const parts=String(iso||todayIsoLocal()).split("-").map(Number);
+  return Math.floor(new Date(parts[0],(parts[1]||1)-1,parts[2]||1,0,0,0,0).getTime()/1000);
+}
+function fmtShortDate(iso){
+  const parts=String(iso||todayIsoLocal()).split("-").map(Number);
+  const d=new Date(parts[0],(parts[1]||1)-1,parts[2]||1);
+  return d.toLocaleDateString([],{day:"numeric",month:"short",year:"numeric"});
+}
+let monitorFilter={mode:"24h",date:todayIsoLocal(),query:"",status:"all"};
+try{
+  const savedMode=localStorage.getItem("panel-mon-mode");
+  if(["24h","today","yesterday","3d","7d","30d"].includes(savedMode)) monitorFilter.mode=savedMode;
+}catch(e){}
+function computeMonitorWindow(){
+  const nowSec=Math.floor(Date.now()/1000);
+  const nowHour=Math.floor(nowSec/3600)*3600;
+  const today=todayIsoLocal();
+  const m=monitorFilter.mode;
+  if(m==="today"){
+    const s=localMidnightEpoch(today);
+    return {start:s,end:s+86400,bucket:3600,left:"00:00",mid:"Today · Hourly",right:"23:00",date:today};
+  }
+  if(m==="yesterday"){
+    const y=shiftIsoDate(today,-1), s=localMidnightEpoch(y);
+    return {start:s,end:s+86400,bucket:3600,left:"00:00",mid:"Yesterday · Hourly",right:"23:00",date:y};
+  }
+  if(m==="date"){
+    const iso=monitorFilter.date||today, s=localMidnightEpoch(iso);
+    return {start:s,end:s+86400,bucket:3600,left:"00:00",mid:fmtShortDate(iso)+" · Hourly",right:"23:00",date:iso};
+  }
+  if(m==="3d"){
+    const e=nowHour+3600;
+    return {start:e-72*3600,end:e,bucket:3600,left:"72h ago",mid:"Hourly · 3 days",right:"Now",date:today};
+  }
+  if(m==="7d"){
+    const e=nowHour+3600;
+    return {start:e-7*86400,end:e,bucket:21600,left:"7d ago",mid:"6h blocks · 7 days",right:"Now",date:today};
+  }
+  if(m==="30d"){
+    const e=localMidnightEpoch(today)+86400;
+    return {start:e-30*86400,end:e,bucket:86400,left:"30d ago",mid:"Daily · 30 days",right:"Today",date:today};
+  }
+  const e=nowHour+3600;
+  return {start:e-24*3600,end:e,bucket:3600,left:"24h ago",mid:"Hourly · 24h",right:"Now",date:today};
+}
+function monitorsEndpoint(){
+  const w=computeMonitorWindow();
+  return "/api/monitors?start="+w.start+"&end="+w.end+"&bucket="+w.bucket;
+}
+function fmtUptimePct(v){
+  if(v===null||v===undefined) return "--";
+  const n=Number(v);
+  if(n>=100) return "100%";
+  if(n<=0) return "0%";
+  return n.toFixed(n>=99?2:1)+"%";
+}
+function fmtBarWindow(bar,bucketSec){
+  const a=new Date(bar.start*1000), b=new Date(bar.end*1000);
+  if(bucketSec>=86400)
+    return a.toLocaleDateString([],{day:"numeric",month:"short",year:"numeric"});
+  const t1=a.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hour12:false});
+  const t2=b.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hour12:false});
+  const day=a.toLocaleDateString([],{day:"numeric",month:"short"});
+  return t1+" - "+t2+" · "+day;
+}
+function monitorStatusBadge(m){
+  if(m.status==="up") return '<span class="badge good">UP</span>';
+  if(m.status==="down") return '<span class="badge bad">DOWN</span>';
+  if(m.status==="paused") return '<span class="badge neutral">PAUSED</span>';
+  return '<span class="badge warn">PENDING</span>';
+}
+function monitorTone(m){
+  return m.status==="up"?"good":m.status==="down"?"bad":"warn";
+}
+function renderUptimeBarsHtml(m){
+  const bars=m.bars||[];
+  const cls="uptime-ticks"+(bars.length>36?" dense":"");
+  return '<span class="'+cls+'">'+bars.map((b,idx)=>
+    '<i class="'+esc(b.status)+'" data-bar-mon="'+esc(m.id)+'" data-bar-idx="'+idx+'"></i>'
+  ).join("")+'</span>';
+}
 let loadErrors = {};   // key -> last fetch error message
 let loadSettled = {};  // key -> true once first attempt finished (ok or error)
 let containerFilter = "";
@@ -2496,6 +3688,45 @@ function renderDashboard(){
       fmtBytes(cur.disk_read_bps||0)+"/s · "+fmtBytes(cur.disk_write_bps||0)+"/s</span></div>"+
     "</div></div>";
 
+  const monData=cache.monitors;
+  const monList=monData?monData.monitors:[];
+  const monSum=monData?monData.summary:null;
+  const monWin=computeMonitorWindow();
+  const monBadge=monSum&&monSum.total
+    ? '<span class="badge '+(monSum.down?"bad":monSum.up===monSum.total?"good":"warn")+'">'+
+      monSum.up+" UP"+(monSum.down?" · "+monSum.down+" DOWN":"")+
+      (monSum.paused?" · "+monSum.paused+" PAUSED":"")+"</span>"
+    : '<span class="badge neutral">NO MONITORS</span>';
+  const monDashSwitch='<span class="range-switch" role="group" aria-label="Monitor day filter">'+
+    [["24h","24h"],["today","Today"],["yesterday","Yesterday"]].map(([v,lab])=>
+      '<button type="button" data-mon-mode="'+v+'" class="'+(monitorFilter.mode===v?"on":"")+'">'+lab+"</button>").join("")+
+    "</span>";
+  const monDashRows=monList.slice(0,6).map(m=>{
+    const lat=m.last_check?(m.last_check.latency_ms+" ms"):"-";
+    return '<div class="mon-dash-row">'+
+      '<div class="mon-dash-head"><span class="sdot '+monitorTone(m)+'"></span>'+
+      '<strong>'+esc(m.name)+'</strong>'+
+      '<span class="tag-chip">'+esc(m.method)+'</span>'+
+      (m.is_public?'<span class="tag-chip">Public</span>':"")+
+      '<span class="mon-dash-url mono">'+esc(m.url)+'</span>'+
+      '<span class="spacer" style="flex:1"></span>'+
+      '<span class="chip">'+esc(lat)+'</span>'+monitorStatusBadge(m)+'</div>'+
+      '<div class="metric-row"><span class="cpu-big">'+fmtUptimePct(m.uptime_pct)+'</span>'+
+      renderUptimeBarsHtml(m)+'</div>'+
+      '<div class="uptime-axis"><span>'+esc(monWin.left)+'</span><span>'+esc(monWin.mid)+'</span><span>'+esc(monWin.right)+'</span></div>'+
+      '</div>';
+  }).join("");
+  const apiMonitorsCard='<div class="card span-full"><div class="card-head"><strong>API Monitoring</strong>'+
+    '<span class="spacer"></span>'+monDashSwitch+monBadge+'</div>'+
+    (monList.length
+      ? '<div class="mon-dash-list">'+monDashRows+'</div>'
+      : '<div class="muted small" style="margin-top:12px">No API endpoints monitored yet. Add an endpoint to track hourly uptime and expose a public status page.</div>')+
+    '<div class="card-actions" style="display:flex;gap:8px;flex-wrap:wrap">'+
+    '<button data-goto="monitors">Manage monitors'+(monList.length?" ("+monList.length+")":"")+'</button>'+
+    '<button class="primary" data-mon-new>Add monitor</button>'+
+    '<a href="/status" target="_blank" rel="noopener"><button type="button">Public status page</button></a>'+
+    '</div></div>';
+
   el.innerHTML=pageHead("Dashboard Overview",rangeSwitch())+
     '<div class="hero-title">Server Health Overview</div>'+
     '<div class="hero-sub">Real-time container, resource, and deployment monitoring for '+
@@ -2503,7 +3734,7 @@ function renderDashboard(){
       (historyRange===300?"5 minutes":historyRange===900?"15 minutes":"hour")+
       " with peaks marked.</div>"+
     '<div class="dash-grid">'+storageCard+memoryCard+cpuCard+netCard+diskCard+
-      containersCard+projectsCard+"</div>";
+      containersCard+projectsCard+apiMonitorsCard+"</div>";
   drawDashboardCharts();
   markUpdated();
   updateSidebar(cur);
@@ -2916,10 +4147,431 @@ document.getElementById("sheet-backdrop").addEventListener("click",event=>{
   if(event.target.id==="sheet-backdrop") closeSheet();
 });
 
+/* ---------------- API Monitors ---------------- */
+function setMonitorMode(mode,dateIso){
+  monitorFilter.mode=mode;
+  if(dateIso) monitorFilter.date=dateIso;
+  else if(mode==="today") monitorFilter.date=todayIsoLocal();
+  else if(mode==="yesterday") monitorFilter.date=shiftIsoDate(todayIsoLocal(),-1);
+  if(["24h","today","yesterday","3d","7d","30d"].includes(mode)){
+    try{localStorage.setItem("panel-mon-mode",mode);}catch(e){}
+  }
+  delete inflight.monitors;
+  lastFetchAt.monitors=0;
+  fetchKey("monitors").catch(()=>{});
+}
+function renderMonitors(){
+  const el=document.getElementById("view-monitors");
+  const data=cache.monitors;
+  const win=computeMonitorWindow();
+  const today=todayIsoLocal();
+  const activeDate=monitorFilter.mode==="date"?monitorFilter.date:
+                   monitorFilter.mode==="yesterday"?shiftIsoDate(today,-1):today;
+  const presets=[["24h","24h"],["today","Today"],["yesterday","Yesterday"],["3d","3d"],["7d","7d"],["30d","30d"]];
+  const presetBar='<span class="range-switch" role="group" aria-label="Time window">'+
+    presets.map(([v,lab])=>'<button type="button" data-mon-mode="'+v+'" class="'+(monitorFilter.mode===v?"on":"")+'">'+lab+"</button>").join("")+
+    '</span>';
+  const dayPicker='<span class="day-picker" aria-label="Filter by day">'+
+    '<button type="button" data-mon-day-step="-1" title="Previous day">&lsaquo;</button>'+
+    '<input type="date" id="mon-date-input" value="'+esc(activeDate)+'" max="'+esc(today)+'" aria-label="Pick date">'+
+    '<button type="button" data-mon-day-step="1" title="Next day"'+(activeDate>=today?" disabled":"")+'>&rsaquo;</button>'+
+    '</span>';
+
+  if(!data){
+    el.innerHTML=pageHead("API Monitors")+
+      '<div class="hero-title">API Monitors</div>'+
+      '<div class="hero-sub">Hourly HTTP uptime tracking, response time charts, and public status page.</div>'+
+      '<div class="mon-grid" style="margin-top:16px"><div class="skeleton" style="min-height:220px"></div>'+
+      '<div class="skeleton" style="min-height:220px"></div></div>';
+    return;
+  }
+
+  const all=data.monitors||[];
+  const sum=data.summary||{total:0,up:0,down:0,paused:0,pending:0,public_count:0,overall_uptime_pct:null,avg_latency_ms:null};
+  const settings=data.settings||{public_enabled:true,public_title:"API Status",public_description:""};
+  const q=(monitorFilter.query||"").trim().toLowerCase();
+  const shown=all.filter(m=>{
+    if(monitorFilter.status==="up"&&m.status!=="up") return false;
+    if(monitorFilter.status==="down"&&m.status!=="down") return false;
+    if(monitorFilter.status==="public"&&!m.is_public) return false;
+    if(q&&!(m.name+" "+m.url+" "+(m.group_name||"")).toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const summaryHtml='<div class="mon-summary">'+
+    '<div class="mon-stat"><span class="k">Endpoints Up</span>'+
+    '<span class="v">'+sum.up+' / '+sum.total+'</span>'+
+    '<span class="sub">'+(sum.down?sum.down+" down · ":"")+(sum.paused?sum.paused+" paused · ":"")+
+    (sum.pending?sum.pending+" pending":"All checked")+'</span></div>'+
+    '<div class="mon-stat"><span class="k">Window Uptime</span>'+
+    '<span class="v">'+fmtUptimePct(sum.overall_uptime_pct)+'</span>'+
+    '<span class="sub">'+esc(win.mid)+'</span></div>'+
+    '<div class="mon-stat"><span class="k">Avg Response</span>'+
+    '<span class="v">'+(sum.avg_latency_ms!==null&&sum.avg_latency_ms!==undefined?sum.avg_latency_ms+" ms":"--")+'</span>'+
+    '<span class="sub">Across active checks</span></div>'+
+    '<div class="mon-stat"><span class="k">Public Status</span>'+
+    '<span class="v">'+(settings.public_enabled?"Enabled":"Off")+'</span>'+
+    '<span class="sub">'+sum.public_count+' public · <a href="/status" target="_blank" rel="noopener" style="color:var(--blue);font-weight:600">/status</a></span></div>'+
+    '</div>';
+
+  const statusFilters=[["all","All"],["up","Up"],["down","Down"],["public","Public"]].map(([v,lab])=>
+    '<button type="button" data-mon-status="'+v+'" class="'+(monitorFilter.status===v?"on":"")+'">'+lab+"</button>").join("");
+
+  let cardsHtml="";
+  if(!shown.length){
+    cardsHtml='<div class="empty">'+(all.length
+      ? "No monitors match the current search or status filter."
+      : 'No API monitors configured yet. Click <strong>Add monitor</strong> to start tracking endpoints.')+'</div>';
+  }else{
+    cardsHtml='<div class="mon-grid">'+shown.map(m=>{
+      const last=m.last_check;
+      const latestText=!last ? "Waiting for first check"
+        : last.ok ? ("HTTP "+(last.status_code||"OK")+" · "+last.latency_ms+" ms")
+        : '<span class="mon-err">'+esc(last.error||("HTTP "+(last.status_code||"ERR")))+' · '+last.latency_ms+' ms</span>';
+      const checkedText=last?fmtWhen(last.checked_at*1000):"-";
+      return '<div class="card"><div class="card-head">'+
+        '<span class="sdot '+monitorTone(m)+'"></span>'+
+        '<strong>'+esc(m.name)+'</strong>'+
+        (m.group_name?'<span class="tag-chip">'+esc(m.group_name)+'</span>':"")+
+        (m.is_public?'<span class="tag-chip">Public</span>':"")+
+        '<span class="spacer"></span>'+
+        '<span class="chip">'+esc(m.method)+'</span>'+
+        monitorStatusBadge(m)+'</div>'+
+        '<div class="metric-row"><span class="cpu-big">'+fmtUptimePct(m.uptime_pct)+'</span>'+
+        renderUptimeBarsHtml(m)+'</div>'+
+        '<div class="uptime-axis"><span>'+esc(win.left)+'</span><span>'+esc(win.mid)+'</span><span>'+esc(win.right)+'</span></div>'+
+        '<div class="chart-wrap"><canvas class="ts compact" id="mon-lat-'+esc(m.id)+'"></canvas></div>'+
+        chartCaption(m.latency_points||[],v=>Math.round(v)+" ms")+
+        '<div class="card-spacer"></div>'+
+        '<div class="kv detail-rows">'+
+        '<div class="row"><span class="k">Endpoint</span><span class="v mono" title="'+esc(m.url)+'">'+esc(m.url)+'</span></div>'+
+        '<div class="row"><span class="k">Latest</span><span class="v">'+latestText+'</span></div>'+
+        '<div class="row"><span class="k">Checks</span><span class="v">'+m.up_checks+' / '+m.total_checks+' ok · every '+m.interval_seconds+'s</span></div>'+
+        '<div class="row"><span class="k">Last checked</span><span class="v">'+esc(checkedText)+'</span></div>'+
+        '</div>'+
+        '<div class="mon-card-actions">'+
+        '<button type="button" data-mon-check="'+esc(m.id)+'">Check now</button>'+
+        '<button type="button" data-mon-toggle="'+esc(m.id)+'">'+(m.enabled?"Pause":"Resume")+'</button>'+
+        '<button type="button" data-mon-edit="'+esc(m.id)+'">Edit</button>'+
+        '<span class="spacer"></span>'+
+        '<button type="button" class="danger" data-mon-delete="'+esc(m.id)+'" data-name="'+esc(m.name)+'">Delete</button>'+
+        '</div></div>';
+    }).join("")+'</div>';
+  }
+
+  const incidents=data.incidents||[];
+  const incHtml=incidents.length
+    ? '<div class="card inc-card"><div class="card-head"><strong>Recent Incidents</strong>'+
+      '<span class="spacer"></span><span class="chip">'+incidents.length+' in window</span></div>'+
+      '<div class="timeline" style="margin-top:8px">'+incidents.slice(0,12).map(inc=>
+        '<div class="trow" style="padding:10px 0"><span class="when">'+esc(fmtWhen(inc.checked_at*1000))+'</span>'+
+        '<span class="what"><strong>'+esc(inc.monitor_name)+'</strong> '+
+        '<span class="muted">'+esc(inc.error||"Check failed")+'</span></span>'+
+        '<span class="badge bad">'+(inc.status_code?"HTTP "+inc.status_code:"DOWN")+' · '+inc.latency_ms+' ms</span></div>'
+      ).join("")+'</div></div>'
+    : "";
+
+  el.innerHTML=pageHead("API Monitors")+
+    '<div class="hero-title">API Monitors</div>'+
+    '<div class="hero-sub">Hourly availability bars, latency history, and public status publishing for your APIs and services.</div>'+
+    summaryHtml+
+    '<div class="mon-filter-bar">'+
+    presetBar+dayPicker+
+    '<span class="spacer"></span>'+
+    '<button type="button" data-mon-pub-settings>Public settings</button>'+
+    '<a href="/status" target="_blank" rel="noopener"><button type="button">Open /status</button></a>'+
+    '<button type="button" class="primary" data-mon-new>Add monitor</button>'+
+    '</div>'+
+    '<div class="toolbar" style="margin-top:0">'+
+    '<input type="search" id="mon-search" placeholder="Filter by name, URL, or group…" value="'+esc(monitorFilter.query)+'">'+
+    '<span class="range-switch" role="group" aria-label="Status filter">'+statusFilters+'</span>'+
+    '<span class="spacer"></span>'+
+    '<button type="button" data-refresh>Refresh</button></div>'+
+    cardsHtml+incHtml;
+
+  const search=document.getElementById("mon-search");
+  if(search){
+    search.addEventListener("input",()=>{
+      monitorFilter.query=search.value;
+      const pos=search.selectionStart;
+      renderMonitors();
+      const again=document.getElementById("mon-search");
+      if(again){ again.focus(); again.setSelectionRange(pos,pos); }
+    });
+  }
+  const dateInput=document.getElementById("mon-date-input");
+  if(dateInput){
+    dateInput.addEventListener("change",()=>{
+      if(dateInput.value) setMonitorMode("date",dateInput.value);
+    });
+  }
+  drawMonitorCharts(shown);
+  markUpdated();
+}
+function drawMonitorCharts(list){
+  (list||[]).forEach(m=>{
+    const color=m.status==="down"?"#dc2626":m.status==="paused"?"#8a94a6":"#3b82f6";
+    drawChart("mon-lat-"+m.id,[{label:"Latency",color:color,points:m.latency_points||[]}],v=>Math.round(v)+" ms");
+  });
+}
+function openMonitorSheet(mon){
+  const isEdit=Boolean(mon);
+  sheetState={mode:isEdit?"mon-edit":"mon-new",tab:"",key:isEdit?mon.id:"",busy:false};
+  document.getElementById("sheet-title").textContent=isEdit?("Edit "+mon.name):"Add API Monitor";
+  document.getElementById("sheet-sub").textContent="Checks run on the server and aggregate into hourly uptime bars.";
+  const headersStr=isEdit&&mon.headers&&Object.keys(mon.headers).length
+    ? JSON.stringify(mon.headers,null,2) : "";
+  const methods=["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"];
+  const intervals=[[30,"30 seconds"],[60,"1 minute"],[120,"2 minutes"],[300,"5 minutes"],[600,"10 minutes"],[900,"15 minutes"],[1800,"30 minutes"],[3600,"1 hour"]];
+  const curInt=isEdit?mon.interval_seconds:60;
+  const intHasPreset=intervals.some(([v])=>v===curInt);
+  document.getElementById("sheet-body").innerHTML=
+    '<div class="sheet-error" id="sheet-error"></div>'+
+    '<div class="field-row">'+
+    '<div class="field"><label for="m-name">Display name</label>'+
+    '<input id="m-name" placeholder="e.g. Auth API" value="'+esc(isEdit?mon.name:"")+'" maxlength="80"></div>'+
+    '<div class="field"><label for="m-group">Group (optional)</label>'+
+    '<input id="m-group" placeholder="e.g. Core Services" value="'+esc(isEdit?(mon.group_name||""):"")+'" maxlength="50"></div></div>'+
+    '<div class="field-row" style="grid-template-columns:130px minmax(0,1fr)">'+
+    '<div class="field"><label for="m-method">Method</label>'+
+    '<select id="m-method">'+methods.map(md=>'<option value="'+md+'"'+(isEdit&&mon.method===md?" selected":"")+'>'+md+'</option>').join("")+'</select></div>'+
+    '<div class="field"><label for="m-url">Endpoint URL</label>'+
+    '<input id="m-url" placeholder="https://api.example.com/health" value="'+esc(isEdit?mon.url:"")+'" autocomplete="off" spellcheck="false"></div></div>'+
+    '<div class="field-row">'+
+    '<div class="field"><label for="m-interval">Check interval</label>'+
+    '<select id="m-interval">'+
+    (intHasPreset?"":'<option value="'+curInt+'" selected>'+curInt+' seconds</option>')+
+    intervals.map(([v,lab])=>'<option value="'+v+'"'+(curInt===v?" selected":"")+'>'+lab+'</option>').join("")+
+    '</select></div>'+
+    '<div class="field"><label for="m-timeout">Timeout (seconds)</label>'+
+    '<input id="m-timeout" type="number" min="1" max="60" value="'+esc(isEdit?mon.timeout_seconds:10)+'"></div></div>'+
+    '<div class="field-row">'+
+    '<div class="field"><label for="m-expected">Expected HTTP status</label>'+
+    '<input id="m-expected" placeholder="200-299" value="'+esc(isEdit?mon.expected_status:"200-299")+'" spellcheck="false">'+
+    '<span class="hint">Supports single codes or ranges, e.g. 200-299, 200,204.</span></div>'+
+    '<div class="field"><label for="m-keyword">Body keyword (optional)</label>'+
+    '<input id="m-keyword" placeholder="e.g. &quot;status&quot;:&quot;ok&quot;" value="'+esc(isEdit?(mon.keyword||""):"")+'" spellcheck="false">'+
+    '<span class="hint">Optional text that must appear in the response body.</span></div></div>'+
+    '<div class="toggle-list">'+
+    '<div class="toggle-row"><div class="tl-meta"><span class="tl-title">Show on public status page</span>'+
+    '<span class="tl-sub">Visible at /status without admin sign-in.</span></div>'+
+    '<label class="toggle"><input type="checkbox" id="m-public"'+(isEdit?(mon.is_public?" checked":""):" checked")+'><span class="switch-track"></span></label></div>'+
+    '<div class="toggle-row"><div class="tl-meta"><span class="tl-title">Display URL on public page</span>'+
+    '<span class="tl-sub">Keep off for internal endpoints or private hostnames.</span></div>'+
+    '<label class="toggle"><input type="checkbox" id="m-show-url"'+(isEdit&&mon.show_url_public?" checked":"")+'><span class="switch-track"></span></label></div>'+
+    '<div class="toggle-row"><div class="tl-meta"><span class="tl-title">Active monitoring</span>'+
+    '<span class="tl-sub">Disable to pause scheduled checks while keeping history.</span></div>'+
+    '<label class="toggle"><input type="checkbox" id="m-enabled"'+(isEdit?(mon.enabled?" checked":""):" checked")+'><span class="switch-track"></span></label></div>'+
+    '</div>'+
+    '<details class="env-box"><summary>Advanced request options (TLS, headers, body) <span class="muted small">Expand</span></summary>'+
+    '<div class="env-inner">'+
+    '<div class="toggle-row"><div class="tl-meta"><span class="tl-title">Verify TLS certificate</span>'+
+    '<span class="tl-sub">Turn off only for self-signed local HTTPS services.</span></div>'+
+    '<label class="toggle"><input type="checkbox" id="m-tls"'+(isEdit?(mon.verify_tls?" checked":""):" checked")+'><span class="switch-track"></span></label></div>'+
+    '<div class="toggle-row"><div class="tl-meta"><span class="tl-title">Follow HTTP redirects</span>'+
+    '<span class="tl-sub">Follow 3xx responses automatically.</span></div>'+
+    '<label class="toggle"><input type="checkbox" id="m-redir"'+(isEdit?(mon.follow_redirects?" checked":""):" checked")+'><span class="switch-track"></span></label></div>'+
+    '<div class="field"><label for="m-headers">Custom headers (JSON object)</label>'+
+    '<textarea id="m-headers" class="editor env-input" placeholder="{&quot;Authorization&quot;: &quot;Bearer ...&quot;}" spellcheck="false"></textarea>'+
+    '<span class="hint">Headers are never exposed on the public status page.</span></div>'+
+    '<div class="field"><label for="m-body">Request body (POST / PUT / PATCH)</label>'+
+    '<textarea id="m-body" class="editor env-input" placeholder="{&quot;ping&quot;: true}" spellcheck="false"></textarea></div>'+
+    '</div></details>';
+  document.getElementById("m-headers").value=headersStr;
+  document.getElementById("m-body").value=isEdit?(mon.body||""):"";
+  document.getElementById("sheet-foot").innerHTML=
+    '<button type="button" id="sheet-cancel">Cancel</button>'+
+    '<button type="button" class="primary" id="m-save">'+(isEdit?"Save changes":"Create monitor")+'</button>';
+  document.getElementById("sheet-cancel").addEventListener("click",closeSheet);
+  document.getElementById("m-save").addEventListener("click",()=>submitMonitorSheet(isEdit?mon.id:null));
+  document.getElementById("sheet-backdrop").classList.add("open");
+  document.getElementById("m-name").focus();
+}
+async function submitMonitorSheet(editId){
+  if(sheetState.busy) return;
+  showSheetError("");
+  let headers={};
+  const rawH=(document.getElementById("m-headers").value||"").trim();
+  if(rawH){
+    try{ headers=JSON.parse(rawH); }
+    catch(e){ showSheetError('Custom headers must be valid JSON (e.g. {"X-Key": "value"}).'); return; }
+  }
+  const payload={
+    name:(document.getElementById("m-name").value||"").trim(),
+    group_name:(document.getElementById("m-group").value||"").trim(),
+    method:document.getElementById("m-method").value,
+    url:(document.getElementById("m-url").value||"").trim(),
+    interval_seconds:Number(document.getElementById("m-interval").value)||60,
+    timeout_seconds:Number(document.getElementById("m-timeout").value)||10,
+    expected_status:(document.getElementById("m-expected").value||"200-299").trim(),
+    keyword:(document.getElementById("m-keyword").value||"").trim(),
+    is_public:document.getElementById("m-public").checked,
+    show_url_public:document.getElementById("m-show-url").checked,
+    enabled:document.getElementById("m-enabled").checked,
+    verify_tls:document.getElementById("m-tls").checked,
+    follow_redirects:document.getElementById("m-redir").checked,
+    headers:headers,
+    body:document.getElementById("m-body").value||""
+  };
+  sheetState.busy=true;
+  document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=true);
+  try{
+    const path=editId?("/api/monitors/"+encodeURIComponent(editId)+"/update"):"/api/monitors";
+    await postJson(path,payload);
+    sheetState.busy=false;
+    closeSheet();
+    toast(editId?"Monitor updated":"Monitor added — running initial check");
+    delete inflight.monitors;
+    lastFetchAt.monitors=0;
+    await fetchKey("monitors");
+    setTimeout(()=>fetchKey("monitors").catch(()=>{}),1800);
+  }catch(error){
+    sheetState.busy=false;
+    document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=false);
+    showSheetError(error.message);
+  }
+}
+function openPublicSettingsSheet(){
+  const settings=(cache.monitors&&cache.monitors.settings)||{
+    public_enabled:true,public_title:"API Status",
+    public_description:"Live availability and hourly uptime status for monitored services.",
+    public_listener:null
+  };
+  const publicUrl=location.origin+"/status";
+  sheetState={mode:"mon-pub",tab:"",key:"",busy:false};
+  document.getElementById("sheet-title").textContent="Public Status Page Settings";
+  document.getElementById("sheet-sub").textContent="Share hourly API uptime publicly without granting panel access.";
+  document.getElementById("sheet-body").innerHTML=
+    '<div class="sheet-error" id="sheet-error"></div>'+
+    '<div class="pub-url-box"><code id="pub-url-val">'+esc(publicUrl)+'</code>'+
+    '<button type="button" id="pub-copy-btn">Copy</button>'+
+    '<a href="/status" target="_blank" rel="noopener"><button type="button">Open</button></a></div>'+
+    '<div class="toggle-row"><div class="tl-meta"><span class="tl-title">Enable public status page</span>'+
+    '<span class="tl-sub">Serves /status and /api/public/status without authentication.</span></div>'+
+    '<label class="toggle"><input type="checkbox" id="ps-enabled"'+(settings.public_enabled?" checked":"")+'><span class="switch-track"></span></label></div>'+
+    '<div class="field"><label for="ps-title">Page title</label>'+
+    '<input id="ps-title" value="'+esc(settings.public_title||"API Status")+'" maxlength="80"></div>'+
+    '<div class="field"><label for="ps-desc">Page description</label>'+
+    '<input id="ps-desc" value="'+esc(settings.public_description||"")+'" maxlength="240"></div>'+
+    '<div class="sheet-note">To expose only the status page on a public domain, reverse-proxy only '+
+    '<span class="mono">/status</span>, <span class="mono">/api/public/status</span>, and <span class="mono">/favicon.ico</span>, '+
+    'or set <span class="mono">PANEL_PUBLIC_PORT</span> in <span class="mono">/etc/oracle-panel.env</span> to bind a dedicated read-only listener.'+
+    (settings.public_listener?' Active listener: <span class="mono">'+esc(settings.public_listener)+'</span>.':"")+'</div>';
+  document.getElementById("pub-copy-btn").addEventListener("click",()=>{
+    if(navigator.clipboard&&navigator.clipboard.writeText)
+      navigator.clipboard.writeText(publicUrl).then(()=>toast("Public URL copied"),()=>toast("Copy failed",true));
+    else toast("Clipboard unavailable",true);
+  });
+  document.getElementById("sheet-foot").innerHTML=
+    '<button type="button" id="sheet-cancel">Cancel</button>'+
+    '<button type="button" class="primary" id="ps-save">Save settings</button>';
+  document.getElementById("sheet-cancel").addEventListener("click",closeSheet);
+  document.getElementById("ps-save").addEventListener("click",async()=>{
+    if(sheetState.busy) return;
+    showSheetError("");
+    sheetState.busy=true;
+    document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=true);
+    try{
+      await postJson("/api/monitors/settings",{
+        public_enabled:document.getElementById("ps-enabled").checked,
+        public_title:(document.getElementById("ps-title").value||"").trim(),
+        public_description:(document.getElementById("ps-desc").value||"").trim()
+      });
+      sheetState.busy=false;
+      closeSheet();
+      toast("Public status settings saved");
+      delete inflight.monitors;
+      lastFetchAt.monitors=0;
+      await fetchKey("monitors");
+    }catch(error){
+      sheetState.busy=false;
+      document.querySelectorAll("#sheet-foot button").forEach(b=>b.disabled=false);
+      showSheetError(error.message);
+    }
+  });
+  document.getElementById("sheet-backdrop").classList.add("open");
+}
+async function runMonitorCheckNow(id,btn){
+  if(btn) btn.disabled=true;
+  try{
+    const res=await post("/api/monitors/"+encodeURIComponent(id)+"/check");
+    const r=res.result||{};
+    toast(r.ok
+      ? ("Check passed: HTTP "+(r.status_code||"OK")+" ("+r.latency_ms+" ms)")
+      : ("Check failed: "+(r.error||"Error")+" ("+r.latency_ms+" ms)"), !r.ok);
+    delete inflight.monitors;
+    lastFetchAt.monitors=0;
+    await fetchKey("monitors");
+  }catch(error){
+    toast(error.message,true);
+    if(btn) btn.disabled=false;
+  }
+}
+async function toggleMonitorState(id){
+  try{
+    const res=await post("/api/monitors/"+encodeURIComponent(id)+"/toggle");
+    toast(res.monitor&&res.monitor.enabled?"Monitor resumed":"Monitor paused");
+    delete inflight.monitors;
+    lastFetchAt.monitors=0;
+    await fetchKey("monitors");
+  }catch(error){ toast(error.message,true); }
+}
+function confirmDeleteMonitor(id,name){
+  openConfirm({
+    title:"Delete monitor?",
+    target:name,
+    command:"DELETE monitor "+name+" (including check and hourly history)",
+    warning:"This permanently removes the monitor and its stored uptime history from SQLite.",
+    confirmLabel:"Delete monitor",
+    danger:true,
+    run:async()=>{
+      try{
+        await post("/api/monitors/"+encodeURIComponent(id)+"/delete");
+        toast("Deleted monitor "+name);
+        delete inflight.monitors;
+        lastFetchAt.monitors=0;
+        await fetchKey("monitors");
+      }catch(error){ toast(error.message,true); }
+    }
+  });
+}
+document.addEventListener("mousemove",event=>{
+  const tick=event.target.closest&&event.target.closest("[data-bar-mon]");
+  if(!tick) return;
+  const monId=tick.dataset.barMon, idx=Number(tick.dataset.barIdx);
+  const mons=(cache.monitors&&cache.monitors.monitors)||[];
+  const mon=mons.find(x=>x.id===monId);
+  if(!mon||!mon.bars||!mon.bars[idx]) return;
+  const bar=mon.bars[idx];
+  const bsec=(cache.monitors.window&&cache.monitors.window.bucket_seconds)||3600;
+  const statusLab=bar.status==="up"?"Operational":bar.status==="degraded"?"Degraded":
+                  bar.status==="down"?"Down":"No data";
+  let lines=[
+    "<strong>"+esc(fmtBarWindow(bar,bsec))+"</strong>",
+    "Status: <strong>"+statusLab+"</strong>"
+  ];
+  if(bar.total>0){
+    lines.push("Uptime: <strong>"+fmtUptimePct(bar.uptime_pct)+"</strong> ("+bar.up+"/"+bar.total+" ok)");
+    lines.push("Latency: avg <strong>"+bar.avg_ms+" ms</strong> · max "+bar.max_ms+" ms");
+    if(bar.last_error) lines.push("Error: "+esc(bar.last_error));
+  }
+  const tip=document.getElementById("chart-tip");
+  tip.innerHTML=lines.join("<br>");
+  tip.style.display="block";
+  tip.style.left=Math.min(window.innerWidth-230,event.clientX+14)+"px";
+  tip.style.top=Math.max(10,event.clientY-72)+"px";
+});
+document.addEventListener("mouseout",event=>{
+  if(event.target&&event.target.matches&&event.target.matches("[data-bar-mon]")){
+    const tip=document.getElementById("chart-tip");
+    if(tip) tip.style.display="none";
+  }
+});
+
 /* ---------------- Deployments ---------------- */
 function actionLabel(action){
   return action.replace("project.","Project ").replace("container.","Container ")
-               .replace(/^login$/,"Sign in");
+               .replace("monitor.","Monitor ").replace(/^login$/,"Sign in");
 }
 function resultBadge(result){
   const cls=result==="succeeded"?"good":result==="started"?"warn":
@@ -3076,6 +4728,8 @@ function renderSettings(){
       row("Bind",'<span class="mono">'+esc(s.bind)+":"+s.port+"</span>")+
       row("Projects root",'<span class="mono">'+esc(s.projects_root)+"</span>")+
       row("Audit log",'<span class="mono">'+esc(s.audit_log)+"</span>")+
+      row("Monitors DB",'<span class="mono">'+esc(s.monitors_db||"-")+"</span>")+
+      row("Public status",'<span class="mono">'+esc(s.public_listener||"/status")+"</span>")+
       row("Docker socket",'<span class="mono">'+esc(s.docker_socket)+"</span>")+
       row("Session length",s.session_ttl_hours+" hours")+
     "</div></div>"+
@@ -3310,6 +4964,33 @@ document.addEventListener("click",event=>{
   if(event.target.closest("[data-project-new]")){ openNewProjectModal("compose"); return; }
   const pe=event.target.closest("[data-project-edit]");
   if(pe){ openEditProjectModal(pe.dataset.projectEdit); return; }
+  if(event.target.closest("[data-mon-new]")){ openMonitorSheet(null); return; }
+  if(event.target.closest("[data-mon-pub-settings]")){ openPublicSettingsSheet(); return; }
+  const monMode=event.target.closest("[data-mon-mode]");
+  if(monMode){ setMonitorMode(monMode.dataset.monMode); return; }
+  const monStep=event.target.closest("[data-mon-day-step]");
+  if(monStep){
+    const today=todayIsoLocal();
+    const base=monitorFilter.mode==="date"?monitorFilter.date:
+               monitorFilter.mode==="yesterday"?shiftIsoDate(today,-1):today;
+    const next=shiftIsoDate(base,Number(monStep.dataset.monDayStep)||0);
+    if(next<=today) setMonitorMode("date",next);
+    return;
+  }
+  const monStatus=event.target.closest("[data-mon-status]");
+  if(monStatus){ monitorFilter.status=monStatus.dataset.monStatus; renderMonitors(); return; }
+  const monCheck=event.target.closest("[data-mon-check]");
+  if(monCheck){ runMonitorCheckNow(monCheck.dataset.monCheck,monCheck); return; }
+  const monToggle=event.target.closest("[data-mon-toggle]");
+  if(monToggle){ toggleMonitorState(monToggle.dataset.monToggle); return; }
+  const monEdit=event.target.closest("[data-mon-edit]");
+  if(monEdit){
+    const found=((cache.monitors&&cache.monitors.monitors)||[]).find(x=>x.id===monEdit.dataset.monEdit);
+    if(found) openMonitorSheet(found);
+    return;
+  }
+  const monDel=event.target.closest("[data-mon-delete]");
+  if(monDel){ confirmDeleteMonitor(monDel.dataset.monDelete,monDel.dataset.name||"monitor"); return; }
   const rangeBtn=event.target.closest("[data-range]");
   if(rangeBtn){
     historyRange=Number(rangeBtn.dataset.range);
@@ -3353,19 +5034,20 @@ document.addEventListener("click",event=>{
 });
 
 const RENDERERS={dashboard:renderDashboard,containers:renderContainers,
-                 projects:renderProjects,deployments:renderDeployments,
+                 projects:renderProjects,monitors:renderMonitors,deployments:renderDeployments,
                  logs:renderLogs,settings:renderSettings};
 const ENDPOINTS={host:"/api/host",containers:"/api/containers",projects:"/api/projects",
                  storage:"/api/storage",deployments:"/api/deployments",settings:"/api/settings",
-                 history:"/api/history?range=1h"};
-const ROUTE_DATA={dashboard:["host","containers","projects","storage","history"],
+                 history:"/api/history?range=1h",monitors:monitorsEndpoint};
+const ROUTE_DATA={dashboard:["host","containers","projects","storage","history","monitors"],
                   containers:["containers","host","history"],projects:["projects","containers","host"],
-                  deployments:["deployments","host"],logs:["containers","host"],
+                  monitors:["monitors","host"],deployments:["deployments","host"],logs:["containers","host"],
                   settings:["settings","host"]};
 let inflight={};
 function fetchKey(key){
   if(inflight[key]) return inflight[key];
-  inflight[key]=api(ENDPOINTS[key])
+  const ep=typeof ENDPOINTS[key]==="function"?ENDPOINTS[key]():ENDPOINTS[key];
+  inflight[key]=api(ep)
     .then(data=>{cache[key]=data;delete loadErrors[key];lastDataAt=Date.now();return data;})
     .catch(error=>{loadErrors[key]=error.message||String(error);throw error;})
     .finally(()=>{
@@ -3381,9 +5063,9 @@ function renderRoute(){
   // Instant render from memory; never wait for the network to switch views.
   try{
     if(cache.host) updateSidebar(cache.host.current);
-    const searchFocused=document.activeElement&&document.activeElement.id==="container-search";
+    const searchFocused=document.activeElement&&(document.activeElement.id==="container-search"||document.activeElement.id==="mon-search");
     const logMenuOpen=route==="logs"&&Boolean(openDropdown);
-    if(!(route==="containers"&&searchFocused)&&!logMenuOpen) RENDERERS[route]();
+    if(!((route==="containers"||route==="monitors")&&searchFocused)&&!logMenuOpen) RENDERERS[route]();
   }catch(error){
     console.error("render failed",error);
     const el=document.getElementById("view-"+route);
@@ -3429,6 +5111,7 @@ window.addEventListener("resize",()=>{
   resizeTimer=setTimeout(()=>{
     if(route==="dashboard") drawDashboardCharts();
     else if(route==="containers"&&cache.containers) drawContainerCharts(cache.containers.containers||[]);
+    else if(route==="monitors"&&cache.monitors) drawMonitorCharts(cache.monitors.monitors||[]);
   },120);
 });
 if(!location.hash) history.replaceState(null,"","#/dashboard");
@@ -3438,7 +5121,7 @@ prefetchAll();
 // while the tab is hidden. Never leaves perpetual in-flight requests,
 // so the browser tab spinner can settle.
 const REFRESH_MS={host:5000,containers:10000,projects:15000,storage:30000,
-                  history:15000,deployments:10000,settings:60000};
+                  history:15000,monitors:15000,deployments:10000,settings:60000};
 let refreshBusy=false;
 let lastFetchAt={};
 async function refreshCycle(){
@@ -3473,10 +5156,516 @@ document.addEventListener("visibilitychange",()=>{
 </body></html>
 """
 
+PUBLIC_DISABLED_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Status Page Unavailable</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
+<style>
+  :root{--bg:#f4f6f8;--card:#fff;--border:#e1e7ee;--text:#17233b;--muted:#6b778c;
+        --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display",system-ui,sans-serif}
+  @media (prefers-color-scheme:dark){:root{--bg:#0b0f14;--card:#10161f;--border:#1e2936;--text:#e8eef4;--muted:#7d8b9a}}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);
+       color:var(--text);font-family:var(--font);padding:20px}
+  .box{background:var(--card);border:1px solid var(--border);border-radius:14px;
+       padding:28px 30px;max-width:420px;width:100%;text-align:center}
+  h1{font-size:18px;margin:0 0 8px}
+  p{margin:0;color:var(--muted);font-size:14px;line-height:1.5}
+</style></head><body>
+<div class="box">
+  <h1>Public status page is disabled</h1>
+  <p>The administrator has turned off public status access for this server.</p>
+</div>
+</body></html>
+"""
+
+PUBLIC_STATUS_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API Status</title>
+<link rel="icon" href="/favicon.ico" type="image/svg+xml">
+<script>
+(function(){try{var t=localStorage.getItem("panel-theme");
+if(t!=="dark"&&t!=="light")t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";
+document.documentElement.dataset.theme=t;}catch(e){document.documentElement.dataset.theme="light";}})();
+</script>
+<style>
+  :root{--bg:#f4f6f8;--card:#fff;--border:#e1e7ee;--line:#edf0f4;--text:#17233b;
+        --muted:#8a94a6;--muted2:#5b6b7f;--navy:#17233b;--blue:#3b82f6;--cyan:#5bc8d8;
+        --green:#1d9d4e;--green-bg:#e4f6e9;--green-border:#b9e4c5;
+        --amber:#d97706;--amber-bg:#fdf0dc;--amber-border:#f4d5a6;
+        --red:#dc2626;--red-bg:#fdecec;--red-border:#f5bcbc;--orange:#f59e0b;
+        --hover:#f0f3f7;--chip:#eef1f5;--strip:#f7f9fb;--track:#edf0f4;--input-border:#dde3ea;
+        --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro Display","Helvetica Neue",system-ui,"Segoe UI",sans-serif;
+        --font-display:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","Helvetica Neue",system-ui,"Segoe UI",sans-serif}
+  [data-theme="dark"]{--bg:#0b0f14;--card:#10161f;--border:#1e2936;--line:#1c2634;
+        --text:#e8eef4;--muted:#7d8b9a;--muted2:#a7b4c2;--navy:#2f81f7;
+        --green:#3fb950;--green-bg:#12351c;--green-border:#1f542d;
+        --amber:#e3a008;--amber-bg:#3a2f10;--amber-border:#5e4a18;
+        --red:#ff7b72;--red-bg:#3d1d1d;--red-border:#6e2c2c;
+        --hover:#161e29;--chip:#1a2330;--strip:#0e141c;--track:#1a2330;--input-border:#26303d}
+  *{box-sizing:border-box}
+  html,body{overflow-x:clip}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);
+       font-family:var(--font-sans);font-size:14px;
+       -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+  .wrap{max-width:980px;margin:0 auto;padding:28px 20px 56px}
+  .topbar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:20px}
+  .brand{display:flex;align-items:center;gap:12px;min-width:0;flex:1}
+  .logo{width:36px;height:36px;flex:0 0 36px;border-radius:10px;background:var(--navy);color:#fff;
+        display:grid;place-items:center;font-family:var(--font-display);font-weight:700;font-size:17px;position:relative}
+  .logo::after{content:"";position:absolute;right:4px;bottom:4px;width:8px;height:8px;
+        border-radius:2.5px;background:var(--cyan)}
+  .brand h1{font-family:var(--font-display);font-size:21px;font-weight:700;letter-spacing:-.02em;margin:0;line-height:1.2}
+  .brand p{color:var(--muted);font-size:13px;margin:3px 0 0;line-height:1.4}
+  .top-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .updated{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums;display:inline-flex;align-items:center;gap:7px}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--green)}
+  .dot.warn{background:var(--orange)}
+  .dot.bad{background:var(--red)}
+  button{font-family:inherit;background:var(--card);border:1px solid var(--input-border);color:var(--text);
+         border-radius:9px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer}
+  button:hover:not(:disabled){border-color:var(--muted);background:var(--hover)}
+  button:disabled{opacity:.45;cursor:default}
+  .banner{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:16px 20px;
+          border-radius:14px;border:1px solid var(--border);background:var(--card);margin-bottom:18px}
+  .banner.good{background:var(--green-bg);border-color:var(--green-border)}
+  .banner.warn{background:var(--amber-bg);border-color:var(--amber-border)}
+  .banner.bad{background:var(--red-bg);border-color:var(--red-border)}
+  .banner-dot{width:11px;height:11px;border-radius:50%;flex:0 0 11px;background:var(--muted)}
+  .banner.good .banner-dot{background:var(--green)}
+  .banner.warn .banner-dot{background:var(--amber)}
+  .banner.bad .banner-dot{background:var(--red)}
+  .banner-title{font-family:var(--font-display);font-size:16.5px;font-weight:700;letter-spacing:-.01em}
+  .banner.good .banner-title{color:var(--green)}
+  .banner.warn .banner-title{color:var(--amber)}
+  .banner.bad .banner-title{color:var(--red)}
+  .banner-meta{margin-left:auto;display:flex;gap:16px;flex-wrap:wrap;font-size:13px;color:var(--muted2);font-variant-numeric:tabular-nums}
+  .banner-meta strong{color:var(--text)}
+  .controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+  .controls .spacer{flex:1}
+  .range-switch{display:inline-flex;background:var(--chip);border-radius:9px;padding:3px;gap:2px}
+  .range-switch button{border:0;background:transparent;padding:5px 11px;border-radius:7px;
+        font-size:12.5px;color:var(--muted2)}
+  .range-switch button.on{background:var(--card);color:var(--text);font-weight:700;
+        box-shadow:0 1px 4px rgba(23,35,59,.10)}
+  .day-picker{display:inline-flex;align-items:center;gap:2px;background:var(--card);
+        border:1px solid var(--input-border);border-radius:9px;padding:2px 4px}
+  .day-picker button{border:0;background:transparent;padding:4px 8px;min-height:28px;font-size:13px;border-radius:6px;line-height:1}
+  .day-picker button:hover:not(:disabled){background:var(--hover)}
+  .day-picker input[type=date]{border:0;background:transparent;padding:4px 6px;font-family:inherit;
+        font-size:13px;font-variant-numeric:tabular-nums;min-height:28px;color:var(--text)}
+  .day-picker input[type=date]:focus{outline:none}
+  .group-title{font-size:11.5px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;
+        color:var(--muted);margin:18px 2px 8px}
+  .mon-list{display:grid;gap:12px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px 18px}
+  .card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:26px}
+  .card-head strong{font-size:15px;font-weight:600;letter-spacing:-.01em}
+  .card-head .spacer{flex:1}
+  .sdot{width:8px;height:8px;border-radius:50%;flex:0 0 8px;display:inline-block}
+  .sdot.good{background:var(--green)} .sdot.warn{background:var(--amber)} .sdot.bad{background:var(--red)}
+  .chip{background:var(--chip);color:var(--muted2);border-radius:6px;padding:3px 8px;
+        font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .badge{border-radius:6px;padding:2px 8px;font-size:11px;font-weight:700;letter-spacing:.02em;white-space:nowrap}
+  .badge.good{background:var(--green-bg);color:var(--green)}
+  .badge.warn{background:var(--amber-bg);color:var(--amber)}
+  .badge.bad{background:var(--red-bg);color:var(--red)}
+  .badge.neutral{background:var(--chip);color:var(--muted2)}
+  .mon-url{color:var(--muted);font-size:12px;margin-top:3px;word-break:break-all;font-variant-numeric:tabular-nums}
+  .metric-row{display:flex;align-items:center;gap:14px;min-height:38px;margin:10px 0 4px}
+  .uptime-big{font-family:var(--font-display);font-size:28px;font-weight:700;letter-spacing:-.025em;
+        line-height:1;font-variant-numeric:tabular-nums;min-width:86px;flex-shrink:0}
+  .uptime-ticks{display:flex;gap:2.5px;flex:1;min-width:0;align-items:center}
+  .uptime-ticks.dense{gap:1.5px}
+  .uptime-ticks i{flex:1;height:24px;border-radius:2.5px;background:var(--track);cursor:pointer;
+        transition:transform .1s ease,opacity .1s ease}
+  .uptime-ticks i:hover{transform:scaleY(1.14);opacity:.9}
+  .uptime-ticks i.up{background:#22c55e}
+  .uptime-ticks i.degraded{background:var(--orange)}
+  .uptime-ticks i.down{background:var(--red)}
+  .uptime-axis{display:flex;align-items:center;justify-content:space-between;color:var(--muted);
+        font-size:11px;margin-top:4px;font-variant-numeric:tabular-nums}
+  .chart-wrap{margin-top:10px}
+  canvas.ts{width:100%;height:72px;display:block}
+  .stats-row{display:flex;gap:18px;flex-wrap:wrap;margin-top:10px;padding-top:10px;
+        border-top:1px solid var(--line);font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .stats-row strong{color:var(--text);font-weight:600}
+  .inc-card{margin-top:18px}
+  .trow{display:flex;gap:14px;padding:10px 0;border-bottom:1px solid var(--line);align-items:center;flex-wrap:wrap}
+  .trow:last-child{border-bottom:0}
+  .trow .when{color:var(--muted);font-size:12.5px;min-width:130px;font-variant-numeric:tabular-nums}
+  .trow .what{flex:1;min-width:180px}
+  .empty{color:var(--muted);padding:32px 18px;text-align:center;background:var(--card);
+        border:1px solid var(--border);border-radius:14px}
+  .error-box{background:var(--red-bg);border:1px solid var(--red-border);color:var(--red);
+        border-radius:12px;padding:14px 16px;margin-bottom:16px}
+  footer{margin-top:28px;text-align:center;color:var(--muted);font-size:12px}
+  #tip{position:fixed;pointer-events:none;background:#17233b;color:#fff;border-radius:8px;
+       padding:7px 10px;font-size:12px;font-variant-numeric:tabular-nums;display:none;z-index:50;
+       white-space:nowrap;box-shadow:0 6px 20px rgba(23,35,59,.28)}
+  [data-theme="dark"] #tip{background:#e8eef4;color:#17233b}
+  @media(max-width:640px){
+    .wrap{padding:18px 14px 40px}
+    .uptime-big{font-size:22px;min-width:70px}
+    .banner-meta{margin-left:0;width:100%}
+    .day-picker{flex:1;justify-content:space-between}
+  }
+</style></head><body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <span class="logo">O</span>
+      <div style="min-width:0">
+        <h1 id="page-title">API Status</h1>
+        <p id="page-desc">Live availability and hourly uptime status for monitored services.</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="updated"><span class="dot" id="conn-dot"></span><span id="conn-text">Loading…</span></span>
+      <button type="button" id="theme-btn">Dark</button>
+    </div>
+  </div>
+  <div id="banner-slot"></div>
+  <div class="controls" id="controls-slot"></div>
+  <div id="content-slot"><div class="empty">Loading status…</div></div>
+  <div id="incidents-slot"></div>
+  <footer>Oracle Panel Status · Auto-refreshes every 30s</footer>
+</div>
+<div id="tip"></div>
+<script>
+let statusData=null;
+let filter={mode:"24h",date:todayIsoLocal()};
+function esc(v){
+  return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function todayIsoLocal(){
+  const d=new Date();
+  return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+}
+function shiftIsoDate(iso,delta){
+  const p=String(iso||todayIsoLocal()).split("-").map(Number);
+  const d=new Date(p[0],(p[1]||1)-1,(p[2]||1)+delta);
+  return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+}
+function localMidnightEpoch(iso){
+  const p=String(iso||todayIsoLocal()).split("-").map(Number);
+  return Math.floor(new Date(p[0],(p[1]||1)-1,p[2]||1,0,0,0,0).getTime()/1000);
+}
+function fmtShortDate(iso){
+  const p=String(iso||todayIsoLocal()).split("-").map(Number);
+  return new Date(p[0],(p[1]||1)-1,p[2]||1).toLocaleDateString([],{day:"numeric",month:"short",year:"numeric"});
+}
+function fmtUptimePct(v){
+  if(v===null||v===undefined) return "--";
+  const n=Number(v);
+  if(n>=100) return "100%";
+  if(n<=0) return "0%";
+  return n.toFixed(n>=99?2:1)+"%";
+}
+function fmtWhen(ms){
+  const d=new Date(ms); if(isNaN(d)) return "";
+  return d.toLocaleString([],{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});
+}
+function fmtBarWindow(bar,bsec){
+  const a=new Date(bar.start*1000), b=new Date(bar.end*1000);
+  if(bsec>=86400) return a.toLocaleDateString([],{day:"numeric",month:"short",year:"numeric"});
+  const t1=a.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hour12:false});
+  const t2=b.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hour12:false});
+  return t1+" - "+t2+" · "+a.toLocaleDateString([],{day:"numeric",month:"short"});
+}
+function computeWindow(){
+  const nowHour=Math.floor(Date.now()/3600000)*3600;
+  const today=todayIsoLocal();
+  const m=filter.mode;
+  if(m==="today"){
+    const s=localMidnightEpoch(today);
+    return {start:s,end:s+86400,bucket:3600,left:"00:00",mid:"Today · Hourly",right:"23:00",date:today};
+  }
+  if(m==="yesterday"){
+    const y=shiftIsoDate(today,-1), s=localMidnightEpoch(y);
+    return {start:s,end:s+86400,bucket:3600,left:"00:00",mid:"Yesterday · Hourly",right:"23:00",date:y};
+  }
+  if(m==="date"){
+    const iso=filter.date||today, s=localMidnightEpoch(iso);
+    return {start:s,end:s+86400,bucket:3600,left:"00:00",mid:fmtShortDate(iso)+" · Hourly",right:"23:00",date:iso};
+  }
+  if(m==="3d"){
+    const e=nowHour+3600;
+    return {start:e-72*3600,end:e,bucket:3600,left:"72h ago",mid:"Hourly · 3 days",right:"Now",date:today};
+  }
+  if(m==="7d"){
+    const e=nowHour+3600;
+    return {start:e-7*86400,end:e,bucket:21600,left:"7d ago",mid:"6h blocks · 7 days",right:"Now",date:today};
+  }
+  if(m==="30d"){
+    const e=localMidnightEpoch(today)+86400;
+    return {start:e-30*86400,end:e,bucket:86400,left:"30d ago",mid:"Daily · 30 days",right:"Today",date:today};
+  }
+  const e=nowHour+3600;
+  return {start:e-24*3600,end:e,bucket:3600,left:"24h ago",mid:"Hourly · 24h",right:"Now",date:today};
+}
+function syncThemeBtn(){
+  const cur=document.documentElement.dataset.theme||"light";
+  document.getElementById("theme-btn").textContent=cur==="dark"?"Light":"Dark";
+}
+document.getElementById("theme-btn").addEventListener("click",()=>{
+  const next=(document.documentElement.dataset.theme==="dark")?"light":"dark";
+  document.documentElement.dataset.theme=next;
+  try{localStorage.setItem("panel-theme",next);}catch(e){}
+  syncThemeBtn();
+  renderAll();
+});
+syncThemeBtn();
+
+function drawSparkline(canvasId,points,color){
+  const c=document.getElementById(canvasId); if(!c) return;
+  const dpr=window.devicePixelRatio||1, w=c.clientWidth||300, h=c.clientHeight||72;
+  c.width=w*dpr; c.height=h*dpr;
+  const ctx=c.getContext("2d"); ctx.scale(dpr,dpr);
+  const dark=document.documentElement.dataset.theme==="dark";
+  ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle=dark?"#1c2634":"#edf0f4"; ctx.lineWidth=1;
+  [0.25,0.6,0.9].forEach(f=>{ctx.beginPath();ctx.moveTo(0,h*f);ctx.lineTo(w,h*f);ctx.stroke();});
+  if(!points||points.length<2){
+    ctx.fillStyle=dark?"#7d8b9a":"#8a94a6";
+    ctx.font='11.5px -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif';
+    ctx.fillText("Not enough data points in this window",6,h/2+4);
+    return;
+  }
+  const t0=points[0][0], t1=points[points.length-1][0];
+  let vmax=Math.max(...points.map(p=>p[1])); vmax=vmax>0?vmax*1.15:1;
+  const X=t=>4+(w-8)*(t1>t0?(t-t0)/(t1-t0):0.5);
+  const Y=v=>h-4-(h-14)*Math.min(1,v/vmax);
+  ctx.beginPath();
+  points.forEach((p,i)=>{ const x=X(p[0]),y=Y(p[1]); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+  ctx.lineTo(X(points[points.length-1][0]),h-4);
+  ctx.lineTo(X(points[0][0]),h-4); ctx.closePath();
+  ctx.fillStyle=color+(dark?"1c":"14"); ctx.fill();
+  ctx.beginPath();
+  points.forEach((p,i)=>{ const x=X(p[0]),y=Y(p[1]); i?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+  ctx.strokeStyle=color; ctx.lineWidth=2; ctx.lineJoin="round"; ctx.stroke();
+}
+
+function renderControls(){
+  const today=todayIsoLocal();
+  const activeDate=filter.mode==="date"?filter.date:
+                   filter.mode==="yesterday"?shiftIsoDate(today,-1):today;
+  const presets=[["24h","24h"],["today","Today"],["yesterday","Yesterday"],["3d","3d"],["7d","7d"],["30d","30d"]];
+  document.getElementById("controls-slot").innerHTML=
+    '<span class="range-switch" role="group" aria-label="Time range">'+
+    presets.map(([v,lab])=>'<button type="button" data-mode="'+v+'" class="'+(filter.mode===v?"on":"")+'">'+lab+'</button>').join("")+
+    '</span>'+
+    '<span class="day-picker" aria-label="Filter by day">'+
+    '<button type="button" data-day-step="-1" title="Previous day">&lsaquo;</button>'+
+    '<input type="date" id="pub-date" value="'+esc(activeDate)+'" max="'+esc(today)+'" aria-label="Pick date">'+
+    '<button type="button" data-day-step="1" title="Next day"'+(activeDate>=today?" disabled":"")+'>&rsaquo;</button>'+
+    '</span>'+
+    '<span class="spacer"></span>'+
+    '<button type="button" id="pub-refresh">Refresh</button>';
+  document.getElementById("pub-date").addEventListener("change",e=>{
+    if(e.target.value){ filter.mode="date"; filter.date=e.target.value; loadStatus(); }
+  });
+  document.getElementById("pub-refresh").addEventListener("click",loadStatus);
+}
+
+function renderAll(){
+  renderControls();
+  if(!statusData) return;
+  const page=statusData.page||{};
+  const title=page.title||"API Status";
+  document.title=title;
+  document.getElementById("page-title").textContent=title;
+  document.getElementById("page-desc").textContent=page.description||"";
+
+  const sum=statusData.summary||{total:0,up:0,down:0,paused:0,pending:0,overall_uptime_pct:null,avg_latency_ms:null};
+  const win=computeWindow();
+  let bCls="", bTitle="No public services configured";
+  if(sum.total>0){
+    if(sum.down===0&&sum.up>0){ bCls="good"; bTitle="All Systems Operational"; }
+    else if(sum.down>0&&sum.up>0){ bCls="warn"; bTitle="Partial System Outage"; }
+    else if(sum.down>0&&sum.up===0){ bCls="bad"; bTitle="Major Service Outage"; }
+    else { bCls=""; bTitle="Monitoring Active"; }
+  }
+  document.getElementById("banner-slot").innerHTML=
+    '<div class="banner '+bCls+'"><span class="banner-dot"></span>'+
+    '<span class="banner-title">'+esc(bTitle)+'</span>'+
+    '<span class="banner-meta">'+
+    '<span>Services <strong>'+sum.up+' / '+sum.total+' up</strong></span>'+
+    '<span>Uptime <strong>'+fmtUptimePct(sum.overall_uptime_pct)+'</strong></span>'+
+    (sum.avg_latency_ms!==null&&sum.avg_latency_ms!==undefined?'<span>Avg <strong>'+sum.avg_latency_ms+' ms</strong></span>':"")+
+    '</span></div>';
+
+  const mons=statusData.monitors||[];
+  const content=document.getElementById("content-slot");
+  if(!mons.length){
+    content.innerHTML='<div class="empty">No public API monitors have been published yet.</div>';
+  }else{
+    const groups=[];
+    const byGroup={};
+    mons.forEach(m=>{
+      const g=m.group_name||"";
+      if(!byGroup[g]){ byGroup[g]=[]; groups.push(g); }
+      byGroup[g].push(m);
+    });
+    const showGroupHead=groups.length>1||(groups.length===1&&groups[0]!=="");
+    content.innerHTML=groups.map(g=>{
+      const cards=byGroup[g].map(m=>{
+        const tone=m.status==="up"?"good":m.status==="down"?"bad":"warn";
+        const badge=m.status==="up"?'<span class="badge good">OPERATIONAL</span>':
+                    m.status==="down"?'<span class="badge bad">DOWN</span>':
+                    m.status==="paused"?'<span class="badge neutral">PAUSED</span>':
+                    '<span class="badge warn">PENDING</span>';
+        const bars=m.bars||[];
+        const barsHtml='<span class="uptime-ticks'+(bars.length>36?" dense":"")+'">'+
+          bars.map((b,idx)=>'<i class="'+esc(b.status)+'" data-bar-mon="'+esc(m.id)+'" data-bar-idx="'+idx+'"></i>').join("")+'</span>';
+        const lat=m.last_check?(m.last_check.latency_ms+" ms"):"--";
+        const checked=m.last_check?fmtWhen(m.last_check.checked_at*1000):"-";
+        return '<div class="card"><div class="card-head">'+
+          '<span class="sdot '+tone+'"></span><strong>'+esc(m.name)+'</strong>'+
+          '<span class="spacer"></span>'+
+          '<span class="chip">'+esc(lat)+'</span>'+badge+'</div>'+
+          (m.url?'<div class="mon-url">'+esc(m.url)+'</div>':"")+
+          '<div class="metric-row"><span class="uptime-big">'+fmtUptimePct(m.uptime_pct)+'</span>'+barsHtml+'</div>'+
+          '<div class="uptime-axis"><span>'+esc(win.left)+'</span><span>'+esc(win.mid)+'</span><span>'+esc(win.right)+'</span></div>'+
+          '<div class="chart-wrap"><canvas class="ts" id="pub-lat-'+esc(m.id)+'"></canvas></div>'+
+          '<div class="stats-row">'+
+          '<span>Checks <strong>'+m.up_checks+' / '+m.total_checks+' ok</strong></span>'+
+          '<span>Avg <strong>'+(m.avg_latency_ms!==null&&m.avg_latency_ms!==undefined?m.avg_latency_ms+" ms":"--")+'</strong></span>'+
+          (m.max_latency_ms!==null&&m.max_latency_ms!==undefined?'<span>Peak <strong>'+m.max_latency_ms+' ms</strong></span>':"")+
+          '<span>Updated <strong>'+esc(checked)+'</strong></span>'+
+          '</div></div>';
+      }).join("");
+      return (showGroupHead?'<div class="group-title">'+esc(g||"General")+'</div>':"")+
+             '<div class="mon-list">'+cards+'</div>';
+    }).join("");
+    mons.forEach(m=>{
+      const col=m.status==="down"?"#dc2626":m.status==="paused"?"#8a94a6":"#3b82f6";
+      drawSparkline("pub-lat-"+m.id,m.latency_points||[],col);
+    });
+  }
+
+  const incs=statusData.incidents||[];
+  const incSlot=document.getElementById("incidents-slot");
+  if(incs.length){
+    incSlot.innerHTML='<div class="card inc-card"><div class="card-head"><strong>Recent Incidents</strong>'+
+      '<span class="spacer"></span><span class="chip">'+incs.length+' in window</span></div>'+
+      '<div style="margin-top:8px">'+incs.slice(0,15).map(i=>
+        '<div class="trow"><span class="when">'+esc(fmtWhen(i.checked_at*1000))+'</span>'+
+        '<span class="what"><strong>'+esc(i.monitor_name)+'</strong> '+
+        '<span style="color:var(--muted)">'+esc(i.error||"Service unreachable")+'</span></span>'+
+        '<span class="badge bad">'+(i.status_code?"HTTP "+i.status_code:"DOWN")+' · '+i.latency_ms+' ms</span></div>'
+      ).join("")+'</div></div>';
+  }else{
+    incSlot.innerHTML="";
+  }
+}
+
+async function loadStatus(){
+  const w=computeWindow();
+  const dot=document.getElementById("conn-dot"), txt=document.getElementById("conn-text");
+  try{
+    const r=await fetch("/api/public/status?start="+w.start+"&end="+w.end+"&bucket="+w.bucket);
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    statusData=await r.json();
+    const d=new Date(), pad=n=>String(n).padStart(2,"0");
+    dot.className="dot";
+    txt.textContent="Updated "+pad(d.getHours())+":"+pad(d.getMinutes())+":"+pad(d.getSeconds());
+    renderAll();
+  }catch(err){
+    dot.className="dot bad";
+    txt.textContent="Connection error";
+    document.getElementById("content-slot").innerHTML='<div class="error-box">Could not load status data: '+esc(err.message)+'</div>';
+  }
+}
+
+document.addEventListener("click",e=>{
+  const mb=e.target.closest("[data-mode]");
+  if(mb){ filter.mode=mb.dataset.mode; loadStatus(); return; }
+  const ds=e.target.closest("[data-day-step]");
+  if(ds){
+    const today=todayIsoLocal();
+    const base=filter.mode==="date"?filter.date:filter.mode==="yesterday"?shiftIsoDate(today,-1):today;
+    const next=shiftIsoDate(base,Number(ds.dataset.dayStep)||0);
+    if(next<=today){ filter.mode="date"; filter.date=next; loadStatus(); }
+  }
+});
+document.addEventListener("mousemove",e=>{
+  const tick=e.target.closest&&e.target.closest("[data-bar-mon]");
+  if(!tick||!statusData) return;
+  const mon=(statusData.monitors||[]).find(x=>x.id===tick.dataset.barMon);
+  const idx=Number(tick.dataset.barIdx);
+  if(!mon||!mon.bars||!mon.bars[idx]) return;
+  const bar=mon.bars[idx], bsec=(statusData.window&&statusData.window.bucket_seconds)||3600;
+  const st=bar.status==="up"?"Operational":bar.status==="degraded"?"Degraded":bar.status==="down"?"Down":"No data";
+  let lines=["<strong>"+esc(fmtBarWindow(bar,bsec))+"</strong>","Status: <strong>"+st+"</strong>"];
+  if(bar.total>0){
+    lines.push("Uptime: <strong>"+fmtUptimePct(bar.uptime_pct)+"</strong> ("+bar.up+"/"+bar.total+" ok)");
+    lines.push("Latency: avg <strong>"+bar.avg_ms+" ms</strong> · max "+bar.max_ms+" ms");
+    if(bar.last_error) lines.push("Issue: "+esc(bar.last_error));
+  }
+  const tip=document.getElementById("tip");
+  tip.innerHTML=lines.join("<br>");
+  tip.style.display="block";
+  tip.style.left=Math.min(window.innerWidth-230,e.clientX+14)+"px";
+  tip.style.top=Math.max(10,e.clientY-72)+"px";
+});
+document.addEventListener("mouseout",e=>{
+  if(e.target&&e.target.matches&&e.target.matches("[data-bar-mon]")){
+    document.getElementById("tip").style.display="none";
+  }
+});
+window.addEventListener("resize",()=>{
+  if(statusData&&statusData.monitors){
+    statusData.monitors.forEach(m=>{
+      const col=m.status==="down"?"#dc2626":m.status==="paused"?"#8a94a6":"#3b82f6";
+      drawSparkline("pub-lat-"+m.id,m.latency_points||[],col);
+    });
+  }
+});
+loadStatus();
+setInterval(()=>{ if(!document.hidden) loadStatus(); },30000);
+</script>
+</body></html>
+"""
+
 
 # ---------------------------------------------------------------------------
 # HTTP handler
 # ---------------------------------------------------------------------------
+
+FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    '<rect width="64" height="64" rx="14" fill="#17233b"/>'
+    '<text x="32" y="44" font-family="sans-serif" font-size="36" '
+    'font-weight="700" fill="#ffffff" text-anchor="middle">O</text>'
+    '<rect x="42" y="42" width="14" height="14" rx="4" fill="#5bc8d8"/>'
+    "</svg>"
+)
+
+
+def _parse_monitor_window(query):
+    """Parse optional start, end, and bucket query params for monitor status."""
+    raw_start = (query.get("start") or [""])[0].strip()
+    raw_end = (query.get("end") or [""])[0].strip()
+    raw_bucket = (query.get("bucket") or [""])[0].strip()
+    start = end = bucket = None
+    try:
+        if raw_start:
+            start = int(raw_start)
+        if raw_end:
+            end = int(raw_end)
+        if raw_bucket:
+            bucket = int(raw_bucket)
+            if bucket not in (3600, 21600, 86400):
+                return None, None, None, "bucket must be 3600, 21600, or 86400"
+    except ValueError:
+        return None, None, None, "start, end, and bucket must be integers"
+    if (start is None) != (end is None):
+        return None, None, None, "start and end must be provided together"
+    return start, end, bucket, None
+
 
 class PanelHandler(BaseHTTPRequestHandler):
     server_version = f"OraclePanel/{VERSION}"
@@ -3574,28 +5763,48 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     # -- routes ----------------------------------------------------------
     def do_GET(self):
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path == "/favicon.ico":
-            svg = (
-                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-                '<rect width="64" height="64" rx="14" fill="#17233b"/>'
-                '<text x="32" y="44" font-family="sans-serif" font-size="36" '
-                'font-weight="700" fill="#ffffff" text-anchor="middle">O</text>'
-                '<rect x="42" y="42" width="14" height="14" rx="4" fill="#5bc8d8"/>'
-                "</svg>"
-            )
             return self._send(
-                200, svg, "image/svg+xml",
+                200, FAVICON_SVG, "image/svg+xml",
                 {"Cache-Control": "public, max-age=86400"},
             )
         if path == "/healthz":
             return self._send(200, {"status": "ok", "version": VERSION})
+        if path in ("/status", "/status/"):
+            settings = MONITORS.get_settings()
+            if not settings["public_enabled"]:
+                return self._send(404, PUBLIC_DISABLED_HTML, "text/html; charset=utf-8")
+            return self._send(200, PUBLIC_STATUS_HTML, "text/html; charset=utf-8")
+        if path == "/api/public/status":
+            settings = MONITORS.get_settings()
+            if not settings["public_enabled"]:
+                return self._send(404, {"error": "Public status page is disabled"})
+            start, end, bucket, err = _parse_monitor_window(parse_qs(parsed.query))
+            if err:
+                return self._send(400, {"error": err})
+            return self._send(
+                200,
+                MONITORS.query_status(start=start, end=end, bucket_seconds=bucket, public_only=True),
+                headers={"Cache-Control": "no-store"},
+            )
         if path == "/":
             if self._authenticated():
                 html = DASHBOARD_HTML.replace("__CSRF__", csrf_token(self._session()))
                 return self._send(200, html, "text/html; charset=utf-8")
             html = LOGIN_HTML.replace("__ERROR__", "")
             return self._send(200, html, "text/html; charset=utf-8")
+        if path == "/api/monitors":
+            if not self._require_auth():
+                return
+            start, end, bucket, err = _parse_monitor_window(parse_qs(parsed.query))
+            if err:
+                return self._send(400, {"error": err})
+            return self._send(
+                200,
+                MONITORS.query_status(start=start, end=end, bucket_seconds=bucket, public_only=False),
+            )
         if path == "/api/host":
             if not self._require_auth():
                 return
@@ -3638,6 +5847,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                     "port": PORT,
                     "projects_root": str(SRV_DIR),
                     "audit_log": str(AUDIT_LOG),
+                    "monitors_db": str(MONITORS_DB),
+                    "public_listener": f"{PUBLIC_BIND}:{PUBLIC_PORT}" if PUBLIC_PORT > 0 else "Main server (/status)",
                     "docker_socket": DOCKER_SOCK,
                     "session_ttl_hours": SESSION_TTL_SECONDS // 3600,
                     "hostname": host["hostname"],
@@ -3703,6 +5914,55 @@ class PanelHandler(BaseHTTPRequestHandler):
             if job is None:
                 return self._send(404, {"error": "Job not found"})
             return self._send(200, job)
+        if path == "/api/monitors":
+            if not self._require_auth() or not self._require_csrf():
+                return
+            payload = self._read_json()
+            if payload is None:
+                return
+            monitor, error, status = MONITORS.create_monitor(payload)
+            if error:
+                return self._send(status, {"error": error})
+            return self._send(201, {"status": "ok", "monitor": monitor})
+        if path == "/api/monitors/settings":
+            if not self._require_auth() or not self._require_csrf():
+                return
+            payload = self._read_json()
+            if payload is None:
+                return
+            settings, error = MONITORS.update_settings(payload)
+            if error:
+                return self._send(400, {"error": error})
+            return self._send(200, {"status": "ok", "settings": settings})
+        match = re.match(r"^/api/monitors/([a-f0-9]{12})/(update|delete|toggle|check)$", path)
+        if match:
+            if not self._require_auth() or not self._require_csrf():
+                return
+            monitor_id, action = match.group(1), match.group(2)
+            if action == "update":
+                payload = self._read_json()
+                if payload is None:
+                    return
+                monitor, error, status = MONITORS.update_monitor(monitor_id, payload)
+                if error:
+                    return self._send(status, {"error": error})
+                return self._send(200, {"status": "ok", "monitor": monitor})
+            self._read_body()
+            if action == "delete":
+                ok, error, status = MONITORS.delete_monitor(monitor_id)
+                if error:
+                    return self._send(status, {"error": error})
+                return self._send(200, {"status": "ok", "deleted": ok})
+            if action == "toggle":
+                monitor, error, status = MONITORS.toggle_monitor(monitor_id)
+                if error:
+                    return self._send(status, {"error": error})
+                return self._send(200, {"status": "ok", "monitor": monitor})
+            if action == "check":
+                result, error, status = MONITORS.check_now(monitor_id)
+                if error:
+                    return self._send(status, {"error": error})
+                return self._send(200, {"status": "ok", "result": result})
         return self._send(404, {"error": "Not found"})
 
     def do_POST(self):
@@ -3826,6 +6086,55 @@ class PanelHandler(BaseHTTPRequestHandler):
             if error:
                 return self._send(409, {"error": error})
             return self._send(202, {"job_id": job["id"], "status": "running"})
+        if path == "/api/monitors":
+            if not self._require_auth() or not self._require_csrf():
+                return
+            payload = self._read_json()
+            if payload is None:
+                return
+            monitor, error, status = MONITORS.create_monitor(payload)
+            if error:
+                return self._send(status, {"error": error})
+            return self._send(201, {"status": "ok", "monitor": monitor})
+        if path == "/api/monitors/settings":
+            if not self._require_auth() or not self._require_csrf():
+                return
+            payload = self._read_json()
+            if payload is None:
+                return
+            settings, error = MONITORS.update_settings(payload)
+            if error:
+                return self._send(400, {"error": error})
+            return self._send(200, {"status": "ok", "settings": settings})
+        match = re.match(r"^/api/monitors/([a-f0-9]{12})/(update|delete|toggle|check)$", path)
+        if match:
+            if not self._require_auth() or not self._require_csrf():
+                return
+            monitor_id, action = match.group(1), match.group(2)
+            if action == "update":
+                payload = self._read_json()
+                if payload is None:
+                    return
+                monitor, error, status = MONITORS.update_monitor(monitor_id, payload)
+                if error:
+                    return self._send(status, {"error": error})
+                return self._send(200, {"status": "ok", "monitor": monitor})
+            self._read_body()
+            if action == "delete":
+                ok, error, status = MONITORS.delete_monitor(monitor_id)
+                if error:
+                    return self._send(status, {"error": error})
+                return self._send(200, {"status": "ok", "deleted": ok})
+            if action == "toggle":
+                monitor, error, status = MONITORS.toggle_monitor(monitor_id)
+                if error:
+                    return self._send(status, {"error": error})
+                return self._send(200, {"status": "ok", "monitor": monitor})
+            if action == "check":
+                result, error, status = MONITORS.check_now(monitor_id)
+                if error:
+                    return self._send(status, {"error": error})
+                return self._send(200, {"status": "ok", "result": result})
         return self._send(404, {"error": "Not found"})
 
     def _handle_login(self):
@@ -3853,6 +6162,75 @@ class PanelHandler(BaseHTTPRequestHandler):
             "__ERROR__", '<div class="error">Incorrect password.</div>'
         )
         return self._send(401, html, "text/html; charset=utf-8")
+
+
+class PublicStatusHandler(BaseHTTPRequestHandler):
+    """Read-only HTTP handler for an optional dedicated public status port.
+
+    Serves only /, /status, /api/public/status, /favicon.ico, and /healthz;
+    admin and Docker routes do not exist on this listener.
+    """
+
+    server_version = f"OraclePanelStatus/{VERSION}"
+    protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
+    def _send(self, status, body, content_type="application/json", headers=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        if len(body) > 1024 and "gzip" in self.headers.get("Accept-Encoding", ""):
+            body = gzip.compress(body, compresslevel=6)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close" if self.close_connection else "keep-alive")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
+        log(f"[public] {self.client_address[0]} {format % args}")
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/favicon.ico":
+            return self._send(
+                200, FAVICON_SVG, "image/svg+xml",
+                {"Cache-Control": "public, max-age=86400"},
+            )
+        if path == "/healthz":
+            return self._send(200, {"status": "ok", "version": VERSION})
+        if path in ("/", "/status", "/status/"):
+            settings = MONITORS.get_settings()
+            if not settings["public_enabled"]:
+                return self._send(404, PUBLIC_DISABLED_HTML, "text/html; charset=utf-8")
+            return self._send(200, PUBLIC_STATUS_HTML, "text/html; charset=utf-8")
+        if path == "/api/public/status":
+            settings = MONITORS.get_settings()
+            if not settings["public_enabled"]:
+                return self._send(404, {"error": "Public status page is disabled"})
+            start, end, bucket, err = _parse_monitor_window(parse_qs(parsed.query))
+            if err:
+                return self._send(400, {"error": err})
+            return self._send(
+                200,
+                MONITORS.query_status(start=start, end=end, bucket_seconds=bucket, public_only=True),
+                headers={"Cache-Control": "no-store"},
+            )
+        return self._send(404, {"error": "Not found"})
 
 
 def main(argv):
@@ -3883,15 +6261,21 @@ def main(argv):
         return 1
 
     threading.Thread(target=SAMPLER.run_forever, daemon=True).start()
+    threading.Thread(target=MONITORS.run_forever, daemon=True).start()
     for cache in ALL_CACHES:
         threading.Thread(target=cache.run_forever, daemon=True).start()
     class _Server(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
 
+    if PUBLIC_PORT > 0:
+        public_server = _Server((PUBLIC_BIND, PUBLIC_PORT), PublicStatusHandler)
+        threading.Thread(target=public_server.serve_forever, daemon=True).start()
+        log(f"Public status page listening on http://{PUBLIC_BIND}:{PUBLIC_PORT}/status")
+
     server = _Server((BIND, PORT), PanelHandler)
     log(f"Oracle Panel {VERSION} listening on http://{BIND}:{PORT}")
-    log(f"Projects root: {SRV_DIR}; Docker socket: {DOCKER_SOCK}")
+    log(f"Projects root: {SRV_DIR}; Docker socket: {DOCKER_SOCK}; Monitors DB: {MONITORS_DB}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

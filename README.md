@@ -13,8 +13,19 @@ in-memory cache and the UI switches views instantly from memory.
 - **Dashboard**: storage breakdown (system, Docker images, volumes,
   container layers, build cache, free), memory & swap with
   used/available/cached/buffers, CPU with per-core usage and load average,
-  network throughput and totals, container summary, and a projects
-  summary with service status and last deployment.
+  network throughput and totals, container summary, projects summary with
+  service status and last deployment, and an API monitoring overview with
+  hourly uptime bars.
+- **API Monitors & Public Status Page**: Uptime Kuma-style HTTP/HTTPS
+  monitoring stored in SQLite (`~/srv/panel-data/monitors.db`). Add, edit,
+  pause/resume, delete, and run on-demand checks with custom methods,
+  expected status code ranges, keyword matching, headers, request bodies,
+  and TLS/redirect options. Each monitor renders CPU Health-style hourly
+  uptime bars with interactive tooltips, day filtering (`24h`, `Today`,
+  `Yesterday`, `3d`, `7d`, `30d`, plus a date picker), latency sparklines,
+  and recent incidents. Publish selected monitors on the unauthenticated
+  public status page at `/status` (backed by `/api/public/status`), or on
+  an optional read-only listener via `PANEL_PUBLIC_PORT`.
 - **Time-series charts with peaks**: CPU, memory/swap, network
   download/upload, and disk usage are graphed with flat tinted fills, a
   marked peak dot, and min/avg/peak captions. A 5m/15m/1h range
@@ -113,6 +124,9 @@ Environment variables, normally in `/etc/oracle-panel.env`:
 | `PANEL_SESSION_SECRET` | none | Session signing secret (required). |
 | `PANEL_SRV_DIR` | `~/srv` | Compose projects root. |
 | `PANEL_AUDIT_LOG` | `~/srv/panel-data/audit.log` | Audit log path. |
+| `PANEL_MONITORS_DB` | `~/srv/panel-data/monitors.db` | SQLite database for API monitors and hourly history. |
+| `PANEL_PUBLIC_BIND` | `127.0.0.1` | Bind address for optional dedicated public status listener. |
+| `PANEL_PUBLIC_PORT` | `0` (disabled) | Optional read-only port serving only `/status` and `/api/public/status`. |
 | `PANEL_DOCKER_SOCK` | `/var/run/docker.sock` | Docker socket. |
 
 Change the admin password with
@@ -130,6 +144,23 @@ Manual deploys are unaffected: if the panel is down, your containers and
 `docker compose` workflow keep working exactly as before.
 
 ## Changelog
+
+- **2.5.0**: API Monitoring and Public Status Page.
+  - **Hourly API uptime monitoring**: SQLite-backed HTTP/HTTPS monitor
+    scheduler (`~/srv/panel-data/monitors.db`) with CRUD management
+    (add, edit, pause/resume, delete, check now), custom methods,
+    expected status ranges, keyword checks, custom headers/body, and
+    TLS/redirect controls.
+  - **CPU Health-style hourly bar cards & day filtering**: displays
+    hourly uptime bars with hover tooltips, latency sparklines, recent
+    incidents, and day filters (`24h`, `Today`, `Yesterday`, `3d`, `7d`,
+    `30d`, plus a calendar day picker) in both the Dashboard Overview and
+    the dedicated Monitors view.
+  - **Public status page**: standalone unauthenticated status page at
+    `/status` (and `/api/public/status`) showing only monitors marked
+    public (with secret headers stripped and URLs hidden by default),
+    configurable title/description/toggle, and an optional dedicated
+    read-only listener (`PANEL_PUBLIC_PORT`).
 
 - **2.4.1**: Custom macOS-style dropdowns and pill switch on Container
   Logs. Replaced native browser select menus with custom popovers showing
